@@ -16,7 +16,7 @@ import com.google.android.libraries.mapsplatform.turnbyturn.model.NavState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-// what the helmet is currently showing, also shown in the app UI
+// whatever the helmet is showing right now (app screen shows it too)
 data class HudCue(val turn: Int, val dist: Int, val street: String, val remaining: Int) {
     companion object {
         val NONE = HudCue(NavPacket.TURN_NONE, 0, "", 0)
@@ -27,7 +27,7 @@ object HudFeed {
     private val _cue = MutableStateFlow(HudCue.NONE)
     val cue: StateFlow<HudCue> = _cue
 
-    // sends to the helmet and updates the UI, safe to call when BLE is disconnected
+    // sends to helmet + updates the screen. fine to call even if ble isn't connected
     fun publish(app: BikeHudApp, cue: HudCue) {
         _cue.value = cue
         app.ble.send(cue.turn, cue.dist, cue.street, cue.remaining)
@@ -35,9 +35,9 @@ object HudFeed {
 }
 
 /**
- * Bound by the Navigation SDK's turn-by-turn data feed (registerServiceForNavUpdates).
- * The SDK sends a NavInfo about once a second during guidance, each one is converted to a packet.
- * No Google API calls are made here.
+ * google's turn-by-turn feed binds to this (see registerServiceForNavUpdates in NavSession)
+ * during nav it gets a NavInfo about once a sec and we turn each one into a packet
+ * nothing in here costs money
  */
 class NavUpdatesService : Service() {
     private lateinit var turnByTurnManager: TurnByTurnManager
@@ -65,7 +65,7 @@ class NavUpdatesService : Service() {
             NavState.ENROUTE -> {
                 val step = info.currentStep
                 if (step != null) {
-                    // raw SDK fields, for checking what the road name fields really contain
+                    // debug: print the raw road name fields so we can see what google actually sends
                     Log.d(TAG, "maneuver=${step.maneuver} simple='${step.simpleRoadName}' " +
                         "full='${step.fullRoadName}' instruction='${step.fullInstructionText}'")
                 }
@@ -80,9 +80,9 @@ class NavUpdatesService : Service() {
                     )
                 }
             }
-            // no new route yet, keep showing the last turn
+            // still figuring out the new route, keep showing the last turn
             NavState.REROUTING -> last
-            // keep "arrive" up after the SDK ends guidance, otherwise clear the helmet
+            // nav ended. keep showing arrive if we just got there, otherwise clear the helmet
             NavState.STOPPED -> if (last.turn == NavPacket.TURN_ARRIVE) last.copy(dist = 0) else HudCue.NONE
             else -> last
         }

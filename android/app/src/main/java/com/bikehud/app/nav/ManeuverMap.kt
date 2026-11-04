@@ -4,8 +4,8 @@ import com.bikehud.app.ble.NavPacket
 import com.google.android.libraries.mapsplatform.turnbyturn.model.Maneuver
 
 /**
- * Navigation SDK maneuver -> our packet turn type (see nav/README.md, Maneuver to Turn Type).
- * Anything not listed (straight, depart, name change, ferry, unknown) is sent as straight.
+ * converts google's maneuver numbers to our turn types (table is in nav/README.md)
+ * google has way more types than we do, anything we don't handle just becomes straight
  */
 object ManeuverMap {
     fun toTurnType(maneuver: Int): Int = when (maneuver) {

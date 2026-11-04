@@ -14,10 +14,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Owns the Navigation SDK navigator.
+ * handles the google navigator (start/stop nav, voice, arrival)
  *
- * COST: the only billed call in the app is setDestination() in start(). It runs only from the Start
- * button, at most once per tap, only when idle, and only if DailyCap allows it. No automatic retries.
+ * note on cost: setDestination() in start() is the only thing in the app google charges for.
+ * it only runs when you tap Start, only if nothing else is running, only if DailyCap says ok,
+ * and it never retries by itself
  */
 class NavSession(private val activity: Activity) {
     enum class Phase { LOADING, READY, ROUTING, NAVIGATING, ERROR }
@@ -34,7 +35,7 @@ class NavSession(private val activity: Activity) {
     private var navigator: Navigator? = null
     private var voiceOn = false
 
-    // shows Google's terms dialog the first time, needs location permission already granted
+    // first time this pops up google's terms dialog. location permission has to be granted already
     fun init() {
         if (navigator != null) return
         NavigationApi.getNavigator(activity, object : NavigationApi.NavigatorListener {
@@ -47,7 +48,7 @@ class NavSession(private val activity: Activity) {
             }
 
             override fun onError(errorCode: Int) {
-                // e.g. NOT_AUTHORIZED = API key/restriction problem, TERMS_NOT_ACCEPTED
+                // NOT_AUTHORIZED usually means api key / key restriction problem
                 Log.w(TAG, "navigator error $errorCode")
                 _phase.value = Phase.ERROR
                 _message.value = "Navigation SDK error $errorCode"
@@ -68,7 +69,7 @@ class NavSession(private val activity: Activity) {
         val destination = Waypoint.builder().setLatLng(lat, lng).setTitle(title).build()
         val options = RoutingOptions().travelMode(RoutingOptions.TravelMode.CYCLING)
 
-        // BILLED: one Navigation Request (destination) per call
+        // this is the one that costs money (1 destination)
         nav.setDestination(destination, options).setOnResultListener { status ->
             if (status == Navigator.RouteStatus.OK) {
                 if (simulate) {
@@ -77,14 +78,14 @@ class NavSession(private val activity: Activity) {
                 nav.startGuidance()
                 _phase.value = Phase.NAVIGATING
             } else {
-                // no retry, user has to tap Start again
+                // don't retry, make the user tap Start again
                 _phase.value = Phase.READY
                 _message.value = "Route failed: $status"
             }
         }
     }
 
-    // SDK speaks directions by default, off unless the user turns it on (helmet shows the turns)
+    // google talks by default, we mute it unless the user turns voice on (helmet shows turns anyway)
     fun setVoice(on: Boolean) {
         voiceOn = on
         navigator?.let { applyAudio(it) }

@@ -143,7 +143,7 @@ fun HomeScreen(ble: HudBle, nav: NavSession, lifecycle: Lifecycle, modifier: Mod
 
         TurnCard(cue, phase)
 
-        // destination, Find is free (Android Geocoder), only Start is billed
+        // destination box. Find is free (android geocoder), only Start costs anything
         WhiteCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AppIcon(R.drawable.ic_location_on, Apricot, 20.dp)
@@ -244,7 +244,7 @@ fun HomeScreen(ble: HudBle, nav: NavSession, lifecycle: Lifecycle, modifier: Mod
             Pill(CoralSoft) { Text(it, color = Coral, style = MaterialTheme.typography.bodySmall) }
         }
 
-        // Google's navigation map, only once the navigator is ready (after terms + location permission)
+        // google's nav map, only shows up once the navigator is ready
         if (phase != NavSession.Phase.LOADING && phase != NavSession.Phase.ERROR) {
             Surface(
                 color = CardWhite,
@@ -274,7 +274,7 @@ private fun Pill(color: Color, content: @Composable RowScope.() -> Unit) {
     )
 }
 
-// Material Symbols Rounded drawables (res/drawable/ic_*), license: android/app/MATERIAL_SYMBOLS_LICENSE.txt
+// icons are material symbols rounded (res/drawable/ic_*), license in android/app/MATERIAL_SYMBOLS_LICENSE.txt
 @Composable
 private fun AppIcon(res: Int, tint: Color, size: Dp) {
     Icon(painterResource(res), contentDescription = null, tint = tint, modifier = Modifier.size(size))
@@ -301,7 +301,7 @@ private fun Header(
     }
 
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 10.dp)) {
-        // app badge
+        // little bike logo
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier.size(44.dp).background(Apricot, RoundedCornerShape(14.dp)),
@@ -340,7 +340,7 @@ private fun Header(
     }
 }
 
-// what the helmet is showing right now, the colorful hero card
+// big gradient card at the top, shows the same thing the helmet does
 @Composable
 private fun TurnCard(cue: HudCue, phase: NavSession.Phase) {
     val active = cue.turn != NavPacket.TURN_NONE
@@ -425,7 +425,7 @@ private fun Toggle(label: String, icon: Int, selected: Boolean, enabled: Boolean
     )
 }
 
-// little progress bar for the daily route cap
+// progress bar for how many routes we've used today
 @Composable
 private fun RidesToday(used: Int) {
     val max = DailyCap.MAX_DESTINATIONS_PER_DAY
@@ -461,7 +461,7 @@ private fun turnIcon(turn: Int): Int = when (turn) {
     else -> R.drawable.ic_straight
 }
 
-// Android's built-in geocoder, not a billed Google Maps API
+// android's built in address lookup, free (not a google maps api call)
 private suspend fun geocode(context: Context, address: String): Place? = withContext(Dispatchers.IO) {
     if (!Geocoder.isPresent()) return@withContext null
     try {
@@ -473,13 +473,13 @@ private suspend fun geocode(context: Context, address: String): Place? = withCon
     }
 }
 
-// same rule as the helmet: feet under 0.1 mi, then miles
+// same as the pi: ft under 0.1 mi, otherwise mi
 private fun imperial(meters: Int): String {
     val miles = meters / 1609.344
     return if (miles < 0.1) "${(meters * 3.28084).roundToInt()} ft" else "%.1f mi".format(miles)
 }
 
-// NavigationView needs the activity lifecycle forwarded to it
+// google's map view needs to be told about lifecycle stuff (start/pause/etc) or it breaks
 @Composable
 private fun NavMap(lifecycle: Lifecycle, modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -505,7 +505,7 @@ private fun NavMap(lifecycle: Lifecycle, modifier: Modifier = Modifier) {
     AndroidView(factory = { view }, modifier = modifier)
 }
 
-// design preview in Android Studio (Split/Design view), no phone, BLE, or Google calls needed
+// preview for android studio's split view, lets you see the design without the phone
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true, backgroundColor = 0xFFF5F6FB, widthDp = 390)
 @Composable
 private fun HomePiecesPreview() {

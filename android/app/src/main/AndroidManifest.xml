@@ -4,18 +4,18 @@
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
-    <!-- BLE on Android 12+ -->
+    <!-- bluetooth, android 12+ -->
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <!-- BLE on Android 10/11 -->
+    <!-- bluetooth, android 10/11 -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <!-- needed for navigation, and for BLE scanning on Android 10/11 -->
+    <!-- nav needs this, and so does ble scanning on android 10/11 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!-- navigation notification -->
+    <!-- for the navigating notification -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
@@ -29,12 +29,12 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.BikeHUD">
 
-        <!-- value comes from MAPS_API_KEY in local.properties -->
+        <!-- filled in from MAPS_API_KEY in local.properties -->
         <meta-data
             android:name="com.google.android.geo.API_KEY"
             android:value="${MAPS_API_KEY}" />
 
-        <!-- receives the Navigation SDK turn-by-turn feed -->
+        <!-- google's turn by turn feed sends updates here -->
         <service
             android:name=".nav.NavUpdatesService"
             android:exported="false" />

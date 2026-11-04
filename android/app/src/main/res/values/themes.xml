@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <!-- light window so there's no white flash before Compose draws -->
+    <!-- match the app background so it doesn't flash a different color on launch -->
     <style name="Theme.BikeHUD" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/cloud</item>
     </style>

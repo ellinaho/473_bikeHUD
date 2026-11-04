@@ -5,7 +5,7 @@ import com.google.android.libraries.mapsplatform.turnbyturn.model.Maneuver
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-// pure mapping tests, no Navigation SDK calls
+// mapping tests, doesn't call the nav sdk
 class ManeuverMapTest {
     private fun turn(m: Int) = ManeuverMap.toTurnType(m)
 

@@ -9,12 +9,12 @@ val DuskBlue = Color(0xFF415A77)        // turn card gradient start
 val LavenderGrey = Color(0xFF778DA9)    // secondary text, turn card gradient end
 val AlabasterGrey = Color(0xFFE0E1DD)   // borders, dividers
 
-// light, airy backgrounds
+// backgrounds
 val Cloud = Color(0xFFF5F6FB)           // app background (white with a hint of lavender)
 val CardWhite = Color(0xFFFFFFFF)
 val Mist = Color(0xFFE9EDF6)            // soft tint behind chips/fields
 
-// cheerful accents
+// accent colors
 val Apricot = Color(0xFFF4A261)         // main action + turn arrow
 val ApricotSoft = Color(0xFFFDEBDC)
 val Mint = Color(0xFF5CC79A)            // connected

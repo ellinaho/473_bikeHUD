@@ -14,7 +14,7 @@ object NavPacket {
     const val HEADER_SIZE = 7
     const val MAX_NAME_BYTES = 40
 
-    // turn types, add new ones at the end so old numbers keep their meaning
+    // turn types, only add new ones at the end or the numbers shift and the pi gets confused
     const val TURN_NONE = 0
     const val TURN_STRAIGHT = 1
     const val TURN_LEFT = 2
@@ -53,8 +53,8 @@ object NavPacket {
     }
 
     /**
-     * - builds a packet, distances clamped to 0..65535 m
-     * - street name cut to maxNameBytes without splitting a UTF-8 character
+     * - builds a packet, distances get clamped to 0-65535 (uint16)
+     * - street name gets cut to maxNameBytes without breaking a utf-8 char
      */
     fun pack(turn: Int, dist: Int, street: String, remaining: Int = 0, maxNameBytes: Int = MAX_NAME_BYTES): ByteArray {
         val name = truncateUtf8(street, maxNameBytes.coerceIn(0, MAX_NAME_BYTES))
@@ -76,7 +76,7 @@ object NavPacket {
     private fun truncateUtf8(s: String, maxBytes: Int): ByteArray {
         val bytes = s.toByteArray(Charsets.UTF_8)
         if (bytes.size <= maxBytes) return bytes
-        // back up while the cut lands on a continuation byte (10xxxxxx)
+        // if we cut in the middle of a multi-byte char, back up to the start of it
         var end = maxBytes
         while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
         return bytes.copyOf(end)

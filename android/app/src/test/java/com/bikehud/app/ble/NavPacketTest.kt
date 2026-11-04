@@ -4,7 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-// pure packet tests, no BLE or Google API calls
+// packet tests, no ble or google stuff
 class NavPacketTest {
     private fun hex(s: String) = s.split(" ").map { it.toInt(16).toByte() }.toByteArray()
 
@@ -25,12 +25,12 @@ class NavPacketTest {
 
     @Test
     fun truncatesNameWithoutSplittingChars() {
-        // é is 2 bytes, 30 of them = 60 bytes, cut to 40 = 20 chars
+        // é is 2 bytes, 30 of them is 60 bytes, cut to 40 should be 20 chars
         val p = NavPacket.pack(NavPacket.TURN_LEFT, 10, "é".repeat(30))
         assertEquals(40, p[6].toInt())
         assertEquals("é".repeat(20), String(p, NavPacket.HEADER_SIZE, 40, Charsets.UTF_8))
 
-        // odd limit lands mid-character, backs up to 38
+        // 39 lands in the middle of a char so it should back up to 38
         val q = NavPacket.pack(NavPacket.TURN_LEFT, 10, "é".repeat(30), maxNameBytes = 39)
         assertEquals(38, q[6].toInt())
     }

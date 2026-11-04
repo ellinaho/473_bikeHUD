@@ -82,14 +82,6 @@ class HudBle(context: Context) {
 
     val savedAddress: String? get() = prefs.getString(KEY_ADDRESS, null)
 
-    init {
-        // phone Bluetooth switched off/on. App-scoped object, so registered for the app's lifetime.
-        ContextCompat.registerReceiver(
-            appContext, adapterReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
-    }
-
     fun connect() {
         if (!hasPermission()) {
             _state.value = State.NO_PERMISSION
@@ -126,7 +118,7 @@ class HudBle(context: Context) {
         _state.value = State.DISCONNECTED
     }
 
-    // forget the saved Pi so the next connect() scans again
+    // forget the saved pi so next connect() scans again
     fun forget() {
         disconnect()
         prefs.edit().remove(KEY_ADDRESS).apply()
@@ -245,6 +237,15 @@ class HudBle(context: Context) {
                 }
             }
         }
+    }
+
+    // must come after adapterReceiver is declared, otherwise it's still null here
+    init {
+        // phone Bluetooth switched off/on. App-scoped object, so registered for the app's lifetime.
+        ContextCompat.registerReceiver(
+            appContext, adapterReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     // ---------------- scan ----------------

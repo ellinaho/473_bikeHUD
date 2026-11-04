@@ -4,7 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 
-// light and friendly, no dynamic colors so the app looks the same on every phone
+// light theme, no dynamic colors so it looks the same on every phone
 private val BikeHudColors = lightColorScheme(
     primary = Apricot,
     onPrimary = CardWhite,

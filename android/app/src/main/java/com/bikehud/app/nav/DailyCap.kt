@@ -4,8 +4,8 @@ import android.content.Context
 import java.time.LocalDate
 
 /**
- * Cost guard: limits how many destinations (billed Navigation SDK requests) can be set per day.
- * Count resets at midnight local time.
+ * daily limit on routes so we can't rack up a google bill by accident
+ * each Start = 1 billed destination. resets at midnight
  */
 class DailyCap(context: Context, private val maxPerDay: Int = MAX_DESTINATIONS_PER_DAY) {
     private val prefs = context.getSharedPreferences("daily_cap", Context.MODE_PRIVATE)
@@ -15,7 +15,7 @@ class DailyCap(context: Context, private val maxPerDay: Int = MAX_DESTINATIONS_P
 
     val remaining: Int get() = (maxPerDay - usedToday).coerceAtLeast(0)
 
-    // call right before the billed request, returns false if over the cap
+    // call right before the billed call, false means we're out for today
     fun tryUse(): Boolean {
         val used = usedToday
         if (used >= maxPerDay) return false

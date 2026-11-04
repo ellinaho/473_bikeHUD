@@ -8,7 +8,7 @@ import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import com.bikehud.app.R
 
-// Nunito (rounded, friendly), one variable font file for every weight. License: android/app/NUNITO_OFL.txt
+// nunito font, one variable font file covers every weight. license in android/app/NUNITO_OFL.txt
 @OptIn(ExperimentalTextApi::class)
 private fun nunito(weight: Int) = Font(
     R.font.nunito,
@@ -20,7 +20,7 @@ val Nunito = FontFamily(nunito(400), nunito(600), nunito(700), nunito(800), nuni
 
 private val base = Typography()
 
-// every Material text style, just switched to Nunito
+// default material text styles but with nunito
 val Typography = Typography(
     displayLarge = base.displayLarge.copy(fontFamily = Nunito),
     displayMedium = base.displayMedium.copy(fontFamily = Nunito),

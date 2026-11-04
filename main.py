@@ -1,18 +1,18 @@
 """
-Main helmet program, ran on Raspberry Pi Zero 2 W
+main helmet program for the pi zero 2 w
 
-Runs every subsystem in one process:
-    - GPS (I2C) on its own thread, gps.py blocks on I2C reads + sleeps
-    - radar BLE link to the ESP32 (Pi is the client, bleak)
-    - nav BLE link from the phone app (Pi is the server, bless)
+runs everything in one process:
+    - gps on its own thread (gps.py blocks on reads + sleeps so it can't share the async loop)
+    - radar ble link to the esp32 (pi is the client, bleak)
+    - nav ble link from the phone (pi is the server, bless)
     - rotary encoder for mode + display on/off
-Prints a status line every second. Display is not hooked up yet (display.py is still stubs).
+prints a status line every sec. display isn't hooked up yet since display.py is still stubs
 
-If a subsystem fails to start (missing hardware or library), it is skipped and the rest keep running.
+if something can't start (missing hardware or library) it gets skipped and the rest keeps going
 
 usage:
-    python3 main.py                     # everything
-    python3 main.py --no-radar          # skip a subsystem: --no-gps --no-radar --no-nav --no-encoder
+    python3 main.py                     # run everything
+    python3 main.py --no-radar          # skip stuff: --no-gps --no-radar --no-nav --no-encoder
 """
 
 import argparse
@@ -27,15 +27,15 @@ for folder in ("gps_ms1", "ble", "nav", "encoder_ms1"):
     sys.path.insert(0, os.path.join(ROOT, folder))
 
 KPH_TO_MPH = 0.621371
-STATUS_PERIOD = 1.0         # seconds between status prints
-RADAR_RETRY = 5.0           # seconds between ESP32 reconnect attempts
-ENCODER_POLL = 0.01         # seconds between encoder reads
+STATUS_PERIOD = 1.0         #how often to print status (s)
+RADAR_RETRY = 5.0           #wait between esp32 reconnects (s)
+ENCODER_POLL = 0.01         #encoder poll rate (s)
 
 
 class GPSThread:
     """
-    - runs the PA1010D read loop on a background thread
-    - self.data is the most recent GPSData, None until the GPS starts
+    - runs the gps read loop in the background
+    - self.data is the newest GPSData (None until the gps actually starts)
     """
     def __init__(self):
         self.data = None
@@ -54,7 +54,7 @@ class GPSThread:
                 print("GPS: no ack from config commands, reading anyway")
             while self.running:
                 gps.get_nmea_data()
-                self.data = gps.update_gps_obj()    #also marks data stale if GPS goes quiet
+                self.data = gps.update_gps_obj()    #this also flips valid off if the gps goes quiet
                 time.sleep(0.05)
         except Exception as e:
             self.error = str(e)
@@ -66,8 +66,8 @@ class GPSThread:
 
 async def run_radar(state):
     """
-    - connects to the ESP32 and listens for radar packets, reconnects if the link drops
-    - packets are parsed by ble.handle_radar_packet into ble.radar_data
+    - connects to the esp32 and listens for radar packets, retries if it drops
+    - ble.handle_radar_packet parses them into ble.radar_data
     """
     try:
         import ble
@@ -100,8 +100,8 @@ async def run_radar(state):
 
 async def run_encoder(state):
     """
-    - polls the rotary encoder without blocking
-    - scroll changes HUD mode, long press toggles the display
+    - checks the encoder without blocking
+    - scroll = change mode, long press = display on/off
     """
     try:
         from encoder import HUDEncoder, HUDMode
@@ -123,7 +123,7 @@ async def run_encoder(state):
 
 async def start_nav():
     """
-    - starts the BLE server the phone app connects to, returns the NavReceiver or None
+    - starts the ble server for the phone, returns the NavReceiver (or None if it failed)
     """
     try:
         from nav_receiver import NavReceiver
@@ -189,7 +189,7 @@ async def main(args):
     try:
         while True:
             print(status_line(gps_thread, nav_rx, state))
-            # TODO: feed gps / radar / nav / mode into display.py once it's implemented
+            #TODO: send all of this to display.py once it actually exists
             await asyncio.sleep(STATUS_PERIOD)
     finally:
         for t in tasks:

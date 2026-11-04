@@ -22,7 +22,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         nav = NavSession(this)
         val ble = (application as BikeHudApp).ble
-        // dark status bar icons on the light background
+        // dark status bar icons since the background is light
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        // app closed by the user, end the ride and drop the helmet link
+        // user actually closed the app, so stop nav and disconnect the helmet
         if (isFinishing) {
             nav.cleanup()
             (application as BikeHudApp).ble.disconnect()

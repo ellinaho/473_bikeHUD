@@ -1,8 +1,8 @@
 """
-BLE navigation receiver, ran on Raspberry Pi
+receives nav packets from the phone over ble, ran on pi
 
-Pi acts as a BLE peripheral (GATT server) that the phone app connects to. The app writes nav packets
-(see nav_packet.py) to NAV_CHAR_UUID and the newest one is kept in self.nav for the display.
+pi is the ble server here and the phone connects to it. the app writes packets (see nav_packet.py)
+to NAV_CHAR_UUID and we just hang on to the newest one in self.nav
 """
 
 import asyncio
@@ -20,13 +20,13 @@ DEVICE_NAME = "BikeHUD"
 
 class NavReceiver:
     def __init__(self):
-        self.nav = NavData()    #most recent nav data, returned by get_nav
+        self.nav = NavData()    #newest packet from the phone
         self.server = None
 
     async def start(self):
         """
-        - creates GATT server with one writable characteristic for nav packets
-        - starts advertising, service uuid is included so iOS can find the Pi while app is in background
+        - sets up the gatt server with one writable characteristic
+        - advertises the service uuid so the phone can find us by uuid (pi name isn't reliable)
         """
         self.server = BlessServer(name=DEVICE_NAME)
         self.server.read_request_func = self.on_read
@@ -48,8 +48,8 @@ class NavReceiver:
 
     def on_write(self, characteristic: BlessGATTCharacteristic, value, **kwargs):
         """
-        - called by bless when the phone writes a packet
-        - bad packets are dropped, last good data is kept
+        - bless calls this every time the phone writes
+        - junk packets get ignored and we keep the last good one
         """
         characteristic.value = value
         nav = unpack_nav(bytes(value))
@@ -63,13 +63,13 @@ class NavReceiver:
 
     def get_nav(self) -> NavData:
         """
-        - returns newest NavData, valid = false if phone stopped sending
+        - newest NavData, valid = false if the phone went quiet
         """
         return check_stale(self.nav)
 
 
 async def main():
-    #test: advertise and print nav data every second
+    #quick test: advertise and print whatever comes in
     rx = NavReceiver()
     await rx.start()
     print(f"Advertising as {DEVICE_NAME}, waiting for phone...")

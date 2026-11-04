@@ -5,7 +5,7 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// API key lives in local.properties (gitignored), never in the repo
+// api key is in local.properties (gitignored) so it never ends up in the repo
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
@@ -48,7 +48,7 @@ android {
 
 dependencies {
     implementation(libs.google.navigation) {
-        // Navigation SDK bundles its own Maps SDK
+        // nav sdk already has its own copy of maps, so drop this one
         exclude(group = "com.google.android.gms", module = "play-services-maps")
     }
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
