@@ -22,7 +22,7 @@ class HUDState:
         self.ble = None          # link status from ble_watchdog
         self.gps_time = 0.0      # monotonic time of last GPS / radar update (debug screen)
         self.radar_time = 0.0
-        self.debug = False       # short click toggles the debug screen
+        self.debug = True        # start on the debug screen; short click toggles it
 
 # --- Worker Threads ---
 
@@ -30,8 +30,8 @@ def gps_worker(q):
     """Runs the UART GPS reads."""
     gps = PA1616D_GPS()
     if not gps.gps_init():
-        print("[GPS] Failed to initialize")
-        return
+        # no ack only means config wasn't confirmed; GPS still outputs RMC/GGA by default
+        print("[GPS] Init not acknowledged, continuing to read anyway")
 
     last_valid = None
     while True:
