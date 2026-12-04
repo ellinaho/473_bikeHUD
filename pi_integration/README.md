@@ -73,17 +73,17 @@ dtoverlay=gpio-key,gpio=22,keycode=28,label="ENTER"
 ```
 `miniuart-bt` gives the GPS the good UART on GPIO14/15 and moves Bluetooth to the mini UART. On the Zero 2 W the mini UART's speed follows the GPU core clock, so `core_freq=250` pins it; without it Bluetooth can be flaky.
 
-## Force HDMI on (recommended)
+## Force HDMI on (only if needed)
 
-If the display isn't detected at boot, the HUD has no screen to draw on and fails with `Could not open display`. To force HDMI on at a fixed resolution, edit:
-```bash
-sudo nano /boot/firmware/cmdline.txt
+**Skip this unless the HUD fails with `Could not open display`** (the Pi didn't detect the screen at boot). By default the Pi picks a mode the screen says it supports, which is the safe choice.
+
+If you do need it, add this to the end of the **existing single line** in `/boot/firmware/cmdline.txt`, with a space before it (not on a new line):
 ```
-Add this to the end of the **existing single line**, with a space before it. Don't put it on a new line:
+video=HDMI-A-1:<width>x<height>@60D
 ```
-video=HDMI-A-1:1280x720@60D
-```
-The `D` forces the output on even if nothing is detected. 720p also keeps the frame rate up, since every frame is drawn on the Zero 2's CPU. Use your panel's resolution if it's lower.
+Use a resolution **your screen supports**. The `D` forces the output on even if nothing is detected.
+
+**Warning:** if the screen can't show that mode, the boot text appears and then the screen goes dark for good, and every program (the HUD, any pygame test) draws to a screen you can't see. This happened with `1280x720` on our display. To undo it, delete the `video=...` part from `cmdline.txt` and reboot.
 
 ## Permissions, then reboot
 
@@ -99,13 +99,14 @@ sudo reboot
 
 ```bash
 sudo apt install -y python3-pygame python3-evdev python3-venv bluez
+sudo apt install -y libgl1 libopengl0 libegl1 libgles2   # GL libraries SDL needs to draw on HDMI (else the screen stays black)
 ```
 
 Make the venv with `--system-site-packages` so it can see the apt packages, then pip install the rest:
 ```bash
 cd ~/473_bikeHUD/pi_integration
-python3 -m venv --system-site-packages venv
-venv/bin/pip install -r requirements.txt
+python3 -m venv --system-site-packages ../.venv     # creates ~/473_bikeHUD/.venv (run_hud.sh uses this one)
+../.venv/bin/pip install -r requirements.txt
 ```
 Don't `pip install pygame` or `evdev` into the venv; that would hide the apt versions.
 

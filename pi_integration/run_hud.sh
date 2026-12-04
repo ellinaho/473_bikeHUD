@@ -9,11 +9,13 @@
 #
 # What it does:
 #   1. cd's into pi_integration/ (this script's folder), so it works from anywhere
-#   2. sets SDL_VIDEODRIVER=kmsdrm (draw on HDMI with no desktop) and SDL_AUDIODRIVER=dummy (no sound).
+#   2. sets SDL_VIDEODRIVER=kmsdrm (draw on HDMI with no desktop), SDL_RENDER_DRIVER=opengles2
+#      (draw through the GPU's OpenGL ES) and SDL_AUDIODRIVER=dummy (no sound).
 #      Either can be overridden, e.g. over ssh -Y:  SDL_VIDEODRIVER=x11 ./run_hud.sh --window
 #   3. waits up to 30s after boot for the GPU's display device (/dev/dri/card*)
-#   4. runs main.py with the first venv it finds (venv, .venv, ../venv, ../.venv, ~/venv, ~/.venv),
-#      or system python3 if there is none (which won't have bleak/bless, so set up the venv).
+#   4. runs main.py with the project venv, ~/473_bikeHUD/.venv (../.venv from here). If that doesn't
+#      exist it tries ../venv, .venv, venv, ~/.venv, ~/venv in that order, then system python3
+#      (which won't have bleak/bless/pyserial, so set up the venv).
 #      Extra arguments (like --window or --web) are passed through to main.py.
 
 cd "$(dirname "$(readlink -f "$0")")"
@@ -21,6 +23,9 @@ cd "$(dirname "$(readlink -f "$0")")"
 # kmsdrm = draw to the screen with no desktop. Override for dev, e.g. SDL_VIDEODRIVER=x11 over ssh -Y.
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-kmsdrm}"
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-dummy}"   # no sound used; skips audio probing at startup
+# kmsdrm pushes every frame through the GPU: use OpenGL ES (the Pi GPU's native API, needs libgles2).
+# Without a working GL library SDL fails with "Parameter 'texture' is invalid" and HDMI stays black.
+export SDL_RENDER_DRIVER="${SDL_RENDER_DRIVER:-opengles2}"
 export PYTHONUNBUFFERED=1   # print() shows up in journalctl immediately
 
 # After boot, wait (up to 30s) for the GPU's DRM device before opening the display
@@ -29,8 +34,8 @@ for _ in $(seq 30); do
     sleep 1
 done
 
-# Use the project venv if there is one, otherwise system python3
-for v in venv .venv ../venv ../.venv "$HOME/venv" "$HOME/.venv"; do
+# Use the project venv (../.venv = ~/473_bikeHUD/.venv) first, then fallbacks, otherwise system python3
+for v in ../.venv ../venv .venv venv "$HOME/.venv" "$HOME/venv"; do
     [ -x "$v/bin/python" ] && exec "$v/bin/python" main.py "$@"
 done
 exec python3 main.py "$@"

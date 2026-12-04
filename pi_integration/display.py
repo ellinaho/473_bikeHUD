@@ -149,7 +149,8 @@ class SixVisionDisplay:
         self.turn_icon_left = load_svg("turnLeft.svg", int(H * 0.19))
         self.turn_icon_right = load_svg("turnRight.svg", int(H * 0.19))
 
-        print(f"Started SixOS with dimensions {self.width}x{self.height}")
+        # driver should be "KMSDRM" on the Pi; "offscreen"/"dummy" means nothing reaches HDMI
+        print(f"Started SixOS with dimensions {self.width}x{self.height} (SDL video driver: {pygame.display.get_driver()})")
         return True
 
     def handle_command(self, cmd: str):
