@@ -62,6 +62,7 @@ RESTART_BT_EVERY = 10      # ...before restarting bluetoothd
 LOOP_RESTART_S = 1.0       # pause before restarting a loop that crashed
 
 AS_ROOT = [] if os.geteuid() == 0 else ["sudo", "-n"]   # Pi default user has passwordless sudo
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")   # bluetoothctl colour codes, e.g. "[\x1b[0;92mNEW\x1b[0m]"
 
 
 def log(tag, msg):
@@ -133,8 +134,22 @@ class BLEWatchdog:
         self.stack_gen += 1
 
     async def connected_devices(self):
-        out = await btctl("devices", "Connected")
-        return [m.upper() for m in re.findall(r"Device ([0-9A-Fa-f:]{17})", out)]
+        """MACs of devices that are really connected right now.
+
+        bluetoothctl also prints live discovery events while a scan is running (we scan for the
+        ESP constantly), e.g. "[NEW] Device 7D:80:15:B2:8D:55 ..." for any phone/watch nearby.
+        Matching "Device <mac>" anywhere counted those as connected, so random nearby devices
+        showed up as "the phone". Only accept real list lines (starting with "Device"), and confirm
+        each one with `bluetoothctl info` -> "Connected: yes".
+        """
+        out = ANSI_RE.sub("", await btctl("devices", "Connected"))
+        candidates = {m.upper() for m in re.findall(r"^\s*Device ([0-9A-Fa-f:]{17})", out, re.M)}
+        connected = []
+        for mac in sorted(candidates):
+            info = ANSI_RE.sub("", await btctl("info", mac))
+            if re.search(r"^\s+Connected: yes", info, re.M):
+                connected.append(mac)
+        return connected
 
     # ---------------- ESP32 radar (Pi = central) ----------------
 
