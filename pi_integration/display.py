@@ -56,6 +56,13 @@ RADAR_STALE_S = 0.5
 # this long, that worker is stuck or restarting: stop showing its old values as if they were live.
 GPS_STALE_S = 3.0
 NAV_STALE_S = 3.0
+
+# CPU saving: only redraw when something on screen changed. The data changes far slower than the
+# 30 fps loop (speed/nav ~1 Hz, radar ~10 Hz, clock 1/min), and the last frame simply stays on
+# screen until the next flip. FORCE_REDRAW_S redraws anyway as a safety net; the debug screen's
+# "x.xs ago" text changes every frame, so it is capped at 1 / DEBUG_REDRAW_S fps.
+FORCE_REDRAW_S = 1.0
+DEBUG_REDRAW_S = 0.2
 MIN_CLOSING_MPS = 0.1    # below this, time-to-reach is meaningless (would blow up)
 
 # On screen imperial, sensors metric, convert here
@@ -119,6 +126,8 @@ class SixVisionDisplay:
         self.screen = None
         self.clock = None
         self.display_on = True
+        self._last_sig = None      # what was on screen at the last flip (see _frame_signature)
+        self._last_draw = 0.0      # time.monotonic() of the last flip
 
     def display_init(self) -> bool:
         """Open the window, hide the cursor, load fonts and assets once. Returns False if the panel can't be opened."""
@@ -162,8 +171,27 @@ class SixVisionDisplay:
                 pygame.display.flip()
         return self.display_on
 
+    def _frame_signature(self):
+        """Everything that affects what's drawn. Same signature = same picture, so skip the redraw."""
+        if not self.display_on:
+            return ("off",)
+        if DISPLAY_DATA["debug"]:
+            return ("debug", DISPLAY_DATA["time"], DISPLAY_DATA["debug_cols"])
+        # floats rounded so tiny sensor jitter (e.g. 0.001 deg of radar angle) doesn't force a redraw
+        return ("hud",) + tuple(round(v, 1) if isinstance(v, float) else v
+                                for k, v in DISPLAY_DATA.items() if k != "debug_cols")
+
     def render(self):
-        """Draw one frame and push it to the screen."""
+        """Draw one frame and push it to the screen, but only if something changed."""
+        now = time.monotonic()
+        sig = self._frame_signature()
+        min_gap = DEBUG_REDRAW_S if (self.display_on and DISPLAY_DATA["debug"]) else 0.0
+        overdue = now - self._last_draw >= FORCE_REDRAW_S
+        if not overdue and (sig == self._last_sig or now - self._last_draw < min_gap):
+            self.clock.tick(self.fps)   # nothing new: keep the loop's pace, skip drawing
+            return
+        self._last_sig, self._last_draw = sig, now
+
         if not self.display_on:
             if self.screen is not None:
                 self.screen.fill(BLACK)

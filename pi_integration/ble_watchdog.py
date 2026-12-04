@@ -29,6 +29,10 @@ Pi's job is to always be connectable:
     dropped, so the Pi isn't waiting on a phone that isn't there. Turning back to mode 0 or 1
     re-registers the server so the app can reconnect. Radar is unaffected.
 
+CPU: nav data is posted every PHONE_POLL_S (1s), but the checks above that run bluetoothctl /
+systemctl (a new process each time, slow on a Zero 2) only run every HEALTH_CHECK_S (4s), so a
+phone connecting/disconnecting shows up in the log/debug screen up to ~4s later.
+
 If either loop crashes on an unexpected error, it is logged and restarted on its own; the other
 loop keeps running.
 
@@ -55,7 +59,8 @@ RADAR_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 CONNECT_TIMEOUT_S = 5.0    # bleak scan+connect timeout per attempt
 RADAR_STALE_S = 3.0        # no radar notify for this long while connected -> reconnect
 PHONE_STALE_S = 15.0       # phone connected but silent this long -> disconnect it (None to disable)
-PHONE_POLL_S = 1.0         # phone/adapter health check period
+PHONE_POLL_S = 1.0         # how often nav data + link status are posted to the HUD
+HEALTH_CHECK_S = 4.0       # how often bluetoothctl/systemctl health checks run (each spawns a process)
 REMOVE_AFTER = 2           # consecutive ESP failures before `bluetoothctl remove`
 POWER_CYCLE_EVERY = 5      # ...before power-cycling the adapter
 RESTART_BT_EVERY = 10      # ...before restarting bluetoothd
@@ -234,11 +239,22 @@ class BLEWatchdog:
     async def phone_loop(self):
         rx, gen = None, None
         silent_since = None
+        last_health = None        # time.monotonic() of the last bluetoothctl/systemctl health check
+        last_wanted = None
         while True:
-            await self.bump_if_stack_reset()
+            # Nav packets are posted every PHONE_POLL_S (in-memory, cheap). The checks that spawn
+            # bluetoothctl / systemctl processes (slow on a Zero 2) only run every HEALTH_CHECK_S,
+            # or right away when nav is switched on/off.
+            wanted = self.nav_wanted()
+            health_due = (last_health is None or wanted != last_wanted
+                          or time.monotonic() - last_health >= HEALTH_CHECK_S)
+            last_wanted = wanted
+            if health_due:
+                last_health = time.monotonic()
+                await self.bump_if_stack_reset()
 
             # --- no-nav mode: tear the phone side down and idle until nav is switched back on ---
-            if not self.nav_wanted():
+            if not wanted:
                 if rx is not None:
                     log("NAV", "nav off (no-nav mode): stopping GATT server + advertising")
                     try:
@@ -246,10 +262,11 @@ class BLEWatchdog:
                     except Exception:
                         pass
                     rx, gen = None, None
-                for m in await self.connected_devices():
-                    if m != self.esp_mac:
-                        log("NAV", f"dropping phone {m} (nav off)")
-                        await btctl("disconnect", m)
+                if health_due:
+                    for m in await self.connected_devices():
+                        if m != self.esp_mac:
+                            log("NAV", f"dropping phone {m} (nav off)")
+                            await btctl("disconnect", m)
                 self.phone_mac = None
                 self.post_status()
                 await asyncio.sleep(PHONE_POLL_S)
@@ -277,24 +294,25 @@ class BLEWatchdog:
             # Priority 2: Navigation
             post(self.q, 2, "nav", nav)
 
-            phones = [m for m in await self.connected_devices() if m != self.esp_mac]
-            phone = phones[0] if phones else None
-            if phone != self.phone_mac:
-                log("NAV", f"phone connected ({phone})" if phone else "phone disconnected")
-                self.phone_mac, silent_since = phone, time.monotonic()
+            if health_due:
+                phones = [m for m in await self.connected_devices() if m != self.esp_mac]
+                phone = phones[0] if phones else None
+                if phone != self.phone_mac:
+                    log("NAV", f"phone connected ({phone})" if phone else "phone disconnected")
+                    self.phone_mac, silent_since = phone, time.monotonic()
+                if not phone:
+                    m = re.search(r"ActiveInstances:\s*0x([0-9a-fA-F]+)", await btctl("show"))
+                    if m and int(m.group(1), 16) == 0:
+                        log("NAV", "advertisement lost")
+                        gen = None    # forces re-register next pass
 
-            if phone:
+            if self.phone_mac:
                 if nav.valid:
                     silent_since = time.monotonic()
                 elif PHONE_STALE_S and time.monotonic() - silent_since > PHONE_STALE_S:
                     log("NAV", f"phone silent {PHONE_STALE_S}s, dropping link so app reconnects")
-                    await btctl("disconnect", phone)
+                    await btctl("disconnect", self.phone_mac)
                     silent_since = time.monotonic()
-            else:
-                m = re.search(r"ActiveInstances:\s*0x([0-9a-fA-F]+)", await btctl("show"))
-                if m and int(m.group(1), 16) == 0:
-                    log("NAV", "advertisement lost")
-                    gen = None    # forces re-register next pass
 
             self.post_status()
 
