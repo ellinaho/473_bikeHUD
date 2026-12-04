@@ -4,6 +4,6 @@
 #   - apt's pygame uses Debian's SDL2, which has the kmsdrm backend needed to draw with no desktop
 #   - apt's evdev is prebuilt, so nothing has to compile on the Zero 2
 # so create the venv with --system-site-packages, and do NOT pip install pygame/evdev into it.
-bleak            # ble_watchdog.py / radar_receiver.py (BLE client)
+bleak            # ble_watchdog.py (BLE client)
 bless            # phone_receiver.py (BLE GATT server)
 pyserial==3.5    # gps.py

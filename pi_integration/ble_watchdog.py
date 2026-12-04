@@ -4,27 +4,36 @@ BLE watchdog: owns both BikeHUD BLE links and reconnects them as fast as possibl
   ESP32 radar  (Pi = central)    : Pi connects to the ESP, subscribes to radar notifications.
   Phone nav    (Pi = peripheral) : Pi runs the GATT server + advertising, phone app connects to it.
 
-Everything runs in one asyncio loop (one thread) so the two links can coordinate, e.g. if the ESP
-recovery has to reset the adapter, the phone server is re-registered right after.
+- main.py starts this automatically (the "BLE" worker thread, ble_worker())
+- Everything runs in oneasyncio loop (one thread) so the two links can coordinate
+- if the ESP recovery has to reset the adapter, the phone server is re-registered right after.
 
-ESP: reconnect immediately on drop. A link is considered dropped when
+ESP32 radar: 
+Reconnect immediately on drop. A link is considered dropped when
   - bleak's disconnect callback fires, or
-  - no radar packet for RADAR_STALE_S (ESP sends every radar frame, so silence = dead link), or
+  - no radar packet for RADAR_STALE_S (3s; the ESP sends every radar frame, so silence = dead link)
   - the BT stack was reset underneath us.
-  Repeated connect failures escalate:
-    2+ fails   -> bluetoothctl disconnect + remove <ESP MAC>  (clears stale BlueZ cache)
-    every 5th  -> power-cycle the adapter
-    every 10th -> restart bluetooth.service
+  What to do on failures: 
+    2+ fails   -> bluetoothctl disconnect + remove <ESP MAC>  (clears stale BlueZ cache; the old manual fix)
+    every 5th  -> power-cycle the adapter (restart radio)
+    every 10th -> sudo systemctl restart bluetooth
 
-Phone: the phone app is the one that (re)connects, so the Pi's job is to always be connectable:
+Phone: 
+TODO: check if the phone app is the one that (re)connects
+Pi's job is to always be connectable:
   - re-register GATT server + advertisement whenever bluetoothd restarts / adapter is reset
   - re-register if nothing is connected and the advertisement disappeared
-  - if the phone is "connected" but hasn't written for PHONE_STALE_S, kick it so the app reconnects
+  - if the phone is "connected" but hasn't written for PHONE_STALE_S (15s), kick it so the app
+    reconnects. Set PHONE_STALE_S = None to disable.
+  - knob mode 2 = no-nav mode: the GATT server and advertising are stopped and a connected phone is
+    dropped, so the Pi isn't waiting on a phone that isn't there. Turning back to mode 0 or 1
+    re-registers the server so the app can reconnect. Radar is unaffected.
 
-Use from main.py:
-    threading.Thread(target=ble_worker, args=(event_queue,), daemon=True).start()
-Or standalone to test both links without the display:
-    python3 ble_watchdog.py
+If either loop crashes on an unexpected error, it is logged and restarted on its own; the other
+loop keeps running.
+
+Needs passwordless sudo for rfkill / systemctl (the user created in Raspberry Pi Imager has it).
+
 """
 
 import asyncio
@@ -33,10 +42,12 @@ import queue
 import re
 import struct
 import time
+import traceback
 
 from bleak import BleakClient
 from phone_receiver import PhoneReceiver
 from phone_packet import TURN_NAMES, format_imperial
+from events import post
 
 ESP32_MAC = "8C:94:DF:B8:5A:0A"
 RADAR_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -48,6 +59,7 @@ PHONE_POLL_S = 1.0         # phone/adapter health check period
 REMOVE_AFTER = 2           # consecutive ESP failures before `bluetoothctl remove`
 POWER_CYCLE_EVERY = 5      # ...before power-cycling the adapter
 RESTART_BT_EVERY = 10      # ...before restarting bluetoothd
+LOOP_RESTART_S = 1.0       # pause before restarting a loop that crashed
 
 AS_ROOT = [] if os.geteuid() == 0 else ["sudo", "-n"]   # Pi default user has passwordless sudo
 
@@ -76,8 +88,10 @@ def btctl(*args, timeout=8.0):
 
 
 class BLEWatchdog:
-    def __init__(self, q, esp_mac=ESP32_MAC):
+    def __init__(self, q, nav_enabled=None, esp_mac=ESP32_MAC):
         self.q = q
+        # set = phone link wanted (modes 0/1); cleared = no-nav mode (mode 2). None = always on.
+        self.nav_enabled = nav_enabled
         self.esp_mac = esp_mac.upper()
         self.stack_gen = 0          # bumped whenever the BT stack is reset; phone server re-registers
         self.bt_pid = None
@@ -125,13 +139,16 @@ class BLEWatchdog:
     # ---------------- ESP32 radar (Pi = central) ----------------
 
     def on_radar(self, _sender, data):
+        if len(data) < 13:
+            log("RADAR", f"short packet ({len(data)} bytes), ignored")
+            return
         dist, angle, speed, is_valid = struct.unpack('<fff?', data[:13])
         self.last_radar = time.monotonic()
         self.radar_count += 1
         # Priority 1: Safety Critical
-        self.q.put((1, time.monotonic(), ("radar", {
+        post(self.q, 1, "radar", {
             "tier": 1 if is_valid else 0, "dist": dist, "speed": speed, "angle": angle,
-            "raw": bytes(data).hex(" ")})))
+            "raw": bytes(data).hex(" ")})
 
     async def esp_recover(self, fails):
         if fails >= REMOVE_AFTER:
@@ -190,11 +207,38 @@ class BLEWatchdog:
 
     # ---------------- Phone nav (Pi = peripheral) ----------------
 
+    def nav_wanted(self):
+        return self.nav_enabled is None or self.nav_enabled.is_set()
+
+    def post_status(self):
+        """Link status for the debug screen."""
+        post(self.q, 2, "ble", {
+            "esp": self.esp_connected, "phone": self.phone_mac, "nav_on": self.nav_wanted(),
+            "radar_count": self.radar_count, "last_radar": self.last_radar})
+
     async def phone_loop(self):
         rx, gen = None, None
         silent_since = None
         while True:
             await self.bump_if_stack_reset()
+
+            # --- no-nav mode: tear the phone side down and idle until nav is switched back on ---
+            if not self.nav_wanted():
+                if rx is not None:
+                    log("NAV", "nav off (no-nav mode): stopping GATT server + advertising")
+                    try:
+                        await asyncio.wait_for(rx.stop(), 3.0)
+                    except Exception:
+                        pass
+                    rx, gen = None, None
+                for m in await self.connected_devices():
+                    if m != self.esp_mac:
+                        log("NAV", f"dropping phone {m} (nav off)")
+                        await btctl("disconnect", m)
+                self.phone_mac = None
+                self.post_status()
+                await asyncio.sleep(PHONE_POLL_S)
+                continue
 
             if rx is None or gen != self.stack_gen:
                 if rx is not None:
@@ -216,7 +260,7 @@ class BLEWatchdog:
 
             nav = rx.get_nav()
             # Priority 2: Navigation
-            self.q.put((2, time.monotonic(), ("nav", nav)))
+            post(self.q, 2, "nav", nav)
 
             phones = [m for m in await self.connected_devices() if m != self.esp_mac]
             phone = phones[0] if phones else None
@@ -237,22 +281,31 @@ class BLEWatchdog:
                     log("NAV", "advertisement lost")
                     gen = None    # forces re-register next pass
 
-            # link status for the debug screen
-            self.q.put((2, time.monotonic(), ("ble", {
-                "esp": self.esp_connected, "phone": self.phone_mac,
-                "radar_count": self.radar_count, "last_radar": self.last_radar})))
+            self.post_status()
 
             await asyncio.sleep(PHONE_POLL_S)
 
     # ---------------- entry ----------------
 
+    async def guarded(self, tag, loop_fn):
+        """Run one loop forever: if it crashes, log the error and start it again."""
+        while True:
+            try:
+                await loop_fn()
+            except Exception:
+                log(tag, "loop crashed, restarting:\n" + traceback.format_exc())
+                if tag == "RADAR":
+                    self.esp_connected = False
+            await asyncio.sleep(LOOP_RESTART_S)
+
     async def run(self):
-        await asyncio.gather(self.esp_loop(), self.phone_loop())
+        await asyncio.gather(self.guarded("RADAR", self.esp_loop),
+                             self.guarded("NAV", self.phone_loop))
 
 
-def ble_worker(q):
-    """Thread target for main.py."""
-    asyncio.run(BLEWatchdog(q).run())
+def ble_worker(q, nav_enabled=None):
+    """Thread target for main.py. nav_enabled: threading.Event, cleared = no-nav mode."""
+    asyncio.run(BLEWatchdog(q, nav_enabled).run())
 
 
 if __name__ == "__main__":
@@ -263,7 +316,7 @@ if __name__ == "__main__":
     last_nav = 0.0
     try:
         while True:
-            _, _, (src, d) = q.get()
+            _, _, _, (src, d) = q.get()
             if src == "radar" and d["tier"]:
                 print(f"  radar: {d['dist']:.1f}m {d['speed']:.1f}m/s {d['angle']:.0f}deg")
             elif src == "nav" and time.monotonic() - last_nav > 5:

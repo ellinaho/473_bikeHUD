@@ -16,8 +16,9 @@ import pygame
 import random
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from phone_packet import TURN_NAMES, TURN_NONE, format_imperial
+from phone_packet import TURN_NAMES, TURN_NONE, FEET_PER_METER, format_imperial
 
 # color definitions
 BLACK = (0, 0, 0)
@@ -31,22 +32,51 @@ LIGHT_GREY = (170, 170, 170)
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 # Hard-coded mock values until real data is wired in
+# Used as default in mock mode as well
 DISPLAY_DATA = {
     "speed": 15,
     "units": "mph",
     "mode": 0,
     "nav_valid": False,
-    "turn_dist": 0,
     "turn_distance": "0 ft",
     "turn_direction": None,
     "time": "4:00 PM",
     "radar_alert": False,
     "radar_alert_angle": 0,
-    "debug": False,          # short click toggles the debug screen
+    "radar_dist_ft": None,   # distance to closest approaching vehicle (ft), None when no alert
+    "radar_ttr_s": None,     # time-to-reach = dist / closing speed (s), None when no alert or not closing
+    "debug": False,          # short click toggles between debug and display
     "debug_cols": [[], []],  # [(text, color, is_header), ...] for left / right column
 }
 
+# The ESP sends a radar packet every frame (~10 Hz), threat or not. If none has arrived
+# for this long, the link is down, so clear the alert instead of freezing the last one.
+RADAR_STALE_S = 0.5
+# GPS posts every RMC (1 Hz) and nav is posted every 1 s by the watchdog. If nothing has come for
+# this long, that worker is stuck or restarting: stop showing its old values as if they were live.
+GPS_STALE_S = 3.0
+NAV_STALE_S = 3.0
+MIN_CLOSING_MPS = 0.1    # below this, time-to-reach is meaningless (would blow up)
+
+# On screen imperial, sensors metric, convert here
+KPH_TO_MPH = 0.621371
+KM_TO_MI = 0.621371
+MPS_TO_MPH = 2.23694
+
+# ISHAN TODO: What does each mode do? setup here, i only set 3 modes for now 
+MODE_LAYOUT = {
+    0: {"speed": True, "radar": True, "nav": True, "clock": True},  
+    1: {"speed": True, "radar": True, "nav": True, "clock": True}, 
+    2: {"speed": True, "radar": True, "nav": False, "clock": True},   # mode 2 = no-nav mode (phone link off in main.py)
+}
+
+# Last GPS time anchor (utc_epoch, utc_mono). Kept after the fix is lost: time.monotonic() keeps
+# counting, so the clock stays right without wifi/NTP. None until the first GPS fix since boot.
+_gps_clock = None
+CLOCK_TZ = ZoneInfo("America/New_York")   # HUD clock timezone (handles EST/EDT), independent of the Pi's setting
+
 ticks = 0
+mock_turn_ft = 0   # mock mode only: fake countdown to the next turn (ft)
 
 def load_svg(name: str, height: int) -> pygame.Surface:
     """Load an SVG from the assets folder, rasterized at the given height (aspect preserved).
@@ -151,25 +181,28 @@ class SixVisionDisplay:
         s.fill(BLACK)
 
         center = (W / 2, -H * 0.095)
+        layout = MODE_LAYOUT.get(DISPLAY_DATA["mode"], MODE_LAYOUT[0])
 
         # main ring: gray circle centred above the top edge so only the lower arc shows
         draw_arc(s, GREY, center, H * 0.71, 180, 360, H * 0.025)
 
         # red car indicators, just outside the ring
-        if DISPLAY_DATA["mode"] != 1 and DISPLAY_DATA["radar_alert"]:
+        if layout["radar"] and DISPLAY_DATA["radar_alert"]:
             display_angle = 270 - DISPLAY_DATA["radar_alert_angle"]
             draw_arc(s, RED, center, H * 0.785,
                      max(180, display_angle - 10), min(360, display_angle + 10), H * 0.028)
+            self.draw_radar_distance(s, DISPLAY_DATA["radar_dist_ft"])
+            self.draw_radar_ttr(s, DISPLAY_DATA["radar_ttr_s"])
 
         # speed + units
-        if DISPLAY_DATA["mode"] != 2:
+        if layout["speed"]:
             speed = self.font_speed.render(str(DISPLAY_DATA["speed"]), True, WHITE)
             s.blit(speed, speed.get_rect(center=(W / 2, H * 0.235)))
             units = self.font_units.render(DISPLAY_DATA["units"], True, WHITE)
             s.blit(units, units.get_rect(center=(W / 2, H * 0.46)))
 
         # next turn, bottom-left
-        if DISPLAY_DATA["nav_valid"]:
+        if layout["nav"] and DISPLAY_DATA["nav_valid"]:
             if DISPLAY_DATA["turn_direction"] == "left":
                 s.blit(self.turn_icon_left, self.turn_icon_left.get_rect(topleft=(W * 0.05, H * 0.64)))
             elif DISPLAY_DATA["turn_direction"] == "right":
@@ -177,15 +210,32 @@ class SixVisionDisplay:
             dist = self.font_small.render(DISPLAY_DATA["turn_distance"], True, WHITE)
             s.blit(dist, dist.get_rect(midleft=(W * 0.05, H * 0.875)))
 
+        # ISHAN TODO: add more turning directions! based on google maps app tho ask alden for more
+
         # logo, bottom-centre
         s.blit(self.logo, self.logo.get_rect(center=(W / 2, H * 0.84)))
 
         # clock, bottom-right
-        clock = self.font_small.render(DISPLAY_DATA["time"], True, WHITE)
-        s.blit(clock, clock.get_rect(midright=(W * 0.95, H * 0.875)))
+        if layout["clock"]:
+            clock = self.font_small.render(DISPLAY_DATA["time"], True, WHITE)
+            s.blit(clock, clock.get_rect(midright=(W * 0.95, H * 0.875)))
 
         pygame.display.flip()
         self.clock.tick(self.fps)
+
+    def draw_radar_distance(self, s, dist_ft):
+        """ 
+        ISHAN TODO: Not sure how to show how far back the approaching vehicle is. I already called it in render() if radar alert is active.
+        dist_ft is feet (float), or None if unknown.
+        """
+        pass
+
+    def draw_radar_ttr(self, s, ttr_s):
+        """
+        ISHAN TODO: Not sure how to show how long until vehicle reaches the bike. I also called this in render() if radar alert is active.
+        ttr_s is seconds (float), or None if the vehicle isn't closing fast enough to estimate.
+        """
+        pass
 
     def render_debug(self):
         """Debug screen: two columns of sensor / link status built by build_debug_cols()."""
@@ -223,20 +273,9 @@ class SixVisionDisplay:
         """Release the display on shutdown."""
         pygame.quit()
 
-# ELLINA <------------------------------------------------------
-# this function is for YOU
-# everything inside here is mock data. So feel free to delete
-# it all and update the DISPLAY_DATA however you want, and integrate
-# with the data sources. Note, this runs ~30 times per second
-# ---
-# i would recomend keeping the ticks tho since it helps with scheduling
-# periodic functions/polling/sensor reading
-# ---
-# I would also reccomend keeping the time update
 def _age(t):
     """'1.2s ago' for a time.monotonic() timestamp, 'never' if 0."""
     return f"{time.monotonic() - t:.1f}s ago" if t else "never"
-
 
 def build_debug_cols(state):
     """Debug screen text. Left: GPS + BLE links. Right: radar packet + nav packet."""
@@ -251,8 +290,8 @@ def build_debug_cols(state):
         gps.append((f"fix: {'YES' if g.valid else 'NO'}   sats: {g.sats}   hdop: {g.hdop:.1f}",
                     GREEN if g.valid else RED, T))
         gps.append((f"lat {g.lat:.5f}   lon {g.lon:.5f}", WHITE, T))
-        gps.append((f"speed {g.speed:.1f} kph   hdg {g.heading:.0f}\u00b0", WHITE, T))
-        gps.append((f"dist {g.dist:.2f} km", WHITE, T))
+        gps.append((f"speed {g.speed * KPH_TO_MPH:.1f} mph   hdg {g.heading:.0f}\u00b0", WHITE, T))
+        gps.append((f"dist {g.dist * KM_TO_MI:.2f} mi", WHITE, T))
     gps.append((f"last update: {_age(state.gps_time)}", LIGHT_GREY, T))
 
     # --- BLE links ---
@@ -263,8 +302,11 @@ def build_debug_cols(state):
     else:
         ble.append((f"ESP32: {'connected' if b.get('esp') else 'DISCONNECTED'}",
                     GREEN if b.get("esp") else RED, T))
-        ble.append((f"phone: {b.get('phone') or 'DISCONNECTED'}",
-                    GREEN if b.get("phone") else RED, T))
+        if not b.get("nav_on", True):
+            ble.append(("phone: off (no-nav mode)", LIGHT_GREY, T))
+        else:
+            ble.append((f"phone: {b.get('phone') or 'DISCONNECTED'}",
+                        GREEN if b.get("phone") else RED, T))
 
     # --- Radar packet ---
     r = state.radar or {}
@@ -272,8 +314,10 @@ def build_debug_cols(state):
     raw = r.get("raw", "").split()
     radar = [("RADAR", WHITE, H),
              (f"threat: {'YES' if threat else 'no'}", RED if threat else GREEN, T),
-             (f"dist {r.get('dist', 0.0):.2f} m   speed {r.get('speed', 0.0):.2f} m/s", WHITE, T),
-             (f"angle {r.get('angle', 0.0):.1f}\u00b0", WHITE, T)]
+             (f"dist {r.get('dist', 0.0) * FEET_PER_METER:.1f} ft   speed {r.get('speed', 0.0) * MPS_TO_MPH:.1f} mph", WHITE, T),
+             (f"angle {r.get('angle', 0.0):.1f}\u00b0   ttr "
+              + (f"{r.get('dist', 0.0) / r['speed']:.1f} s" if r.get("speed", 0.0) > MIN_CLOSING_MPS else "--"),
+              WHITE, T)]
     for i in range(0, len(raw), 8):
         radar.append((("raw: " if i == 0 else "     ") + " ".join(raw[i:i + 8]), LIGHT_GREY, T))
     radar.append((f"pkts {b.get('radar_count', 0)}   last: {_age(state.radar_time)}", LIGHT_GREY, T))
@@ -291,7 +335,6 @@ def build_debug_cols(state):
 
     return [gps + ble, radar + nav]
 
-
 def update_display_data(state=None):
     """Function that runs every 1/30 seconds and updates the display data.
 
@@ -299,23 +342,27 @@ def update_display_data(state=None):
     display's data dictionary. Without a state, it keeps the mock demo values.
     """
 
-    global ticks
+    global ticks, mock_turn_ft, _gps_clock
 
     if state is not None:
+        now = time.monotonic()
+        gps_fresh = bool(state.gps_time) and now - state.gps_time < GPS_STALE_S
+        nav_fresh = bool(getattr(state, "nav_time", 0.0)) and now - state.nav_time < NAV_STALE_S
+
         DISPLAY_DATA["mode"] = int(state.mode)
         DISPLAY_DATA["debug"] = getattr(state, "debug", False)
         if DISPLAY_DATA["debug"]:
             DISPLAY_DATA["debug_cols"] = build_debug_cols(state)
 
-        if state.gps and getattr(state.gps, "valid", False):
+        if gps_fresh and state.gps and getattr(state.gps, "valid", False):
             speed_kph = float(getattr(state.gps, "speed", 0.0))
-            DISPLAY_DATA["speed"] = max(0, int(speed_kph * 0.621371))
+            DISPLAY_DATA["speed"] = max(0, round(speed_kph * KPH_TO_MPH))
             DISPLAY_DATA["units"] = "mph"
         else:
             DISPLAY_DATA["speed"] = 0
             DISPLAY_DATA["units"] = "mph"
 
-        if state.nav and getattr(state.nav, "valid", False):
+        if nav_fresh and state.nav and getattr(state.nav, "valid", False):
             turn_code = getattr(state.nav, "turn", 0)
             turn_name = TURN_NAMES.get(turn_code, "").lower()
             if "left" in turn_name:
@@ -328,18 +375,33 @@ def update_display_data(state=None):
             DISPLAY_DATA["turn_distance"] = format_imperial(int(getattr(state.nav, "dist", 0)))
         else:
             DISPLAY_DATA["nav_valid"] = False
-            DISPLAY_DATA["turn_dist"] = 0
             DISPLAY_DATA["turn_distance"] = "0 ft"
             DISPLAY_DATA["turn_direction"] = None
 
-        if state.radar and state.radar.get("tier", 0) > 0:
+        # only trust radar data that is fresh; a dropped link must not leave a stale alert on screen
+        radar_fresh = bool(state.radar_time) and time.monotonic() - state.radar_time < RADAR_STALE_S
+        if radar_fresh and state.radar and state.radar.get("tier", 0) > 0:
+            dist = float(state.radar.get("dist", 0.0))
+            speed = float(state.radar.get("speed", 0.0))
             DISPLAY_DATA["radar_alert"] = True
             DISPLAY_DATA["radar_alert_angle"] = float(state.radar.get("angle", 0.0))
+            DISPLAY_DATA["radar_dist_ft"] = dist * FEET_PER_METER
+            DISPLAY_DATA["radar_ttr_s"] = dist / speed if speed > MIN_CLOSING_MPS else None
         else:
             DISPLAY_DATA["radar_alert"] = False
             DISPLAY_DATA["radar_alert_angle"] = 0
+            DISPLAY_DATA["radar_dist_ft"] = None
+            DISPLAY_DATA["radar_ttr_s"] = None
 
-        DISPLAY_DATA["time"] = datetime.now().strftime("%I:%M %p")
+        # clock: GPS time when we've had a fix (the Pi has no RTC and no wifi on the road),
+        # otherwise the system clock. Always shown in New York time (CLOCK_TZ).
+        if state.gps and getattr(state.gps, "utc_epoch", None) is not None:
+            _gps_clock = (state.gps.utc_epoch, state.gps.utc_mono)
+        if _gps_clock is not None:
+            utc_epoch, utc_mono = _gps_clock
+            DISPLAY_DATA["time"] = datetime.fromtimestamp(utc_epoch + now - utc_mono, CLOCK_TZ).strftime("%I:%M %p")
+        else:
+            DISPLAY_DATA["time"] = datetime.now(CLOCK_TZ).strftime("%I:%M %p")
         return
 
     # 30 ticks = ~1s
@@ -349,19 +411,21 @@ def update_display_data(state=None):
             DISPLAY_DATA["speed"] = 1
 
     if (ticks % 25) == 0:
-        if (DISPLAY_DATA["turn_dist"] == 0):
-            DISPLAY_DATA["turn_dist"] = 500
+        if mock_turn_ft == 0:
+            mock_turn_ft = 500
             DISPLAY_DATA["turn_direction"] = "left" if DISPLAY_DATA["turn_direction"] == "right" else "right"
 
-        DISPLAY_DATA["turn_dist"] -= 50
+        mock_turn_ft -= 50
         DISPLAY_DATA["nav_valid"] = True
-        DISPLAY_DATA["turn_distance"] = f'{DISPLAY_DATA["turn_dist"]} ft'
+        DISPLAY_DATA["turn_distance"] = f"{mock_turn_ft} ft"
 
     DISPLAY_DATA["radar_alert_angle"] = ((DISPLAY_DATA["radar_alert_angle"] - 2 + 90) % 180) - 90
     DISPLAY_DATA["radar_alert"] = True
+    mock_dist_m = 2.0 + 6.0 * (ticks % 90) / 90                     # mock: 2-8 m
+    DISPLAY_DATA["radar_dist_ft"] = mock_dist_m * FEET_PER_METER
+    DISPLAY_DATA["radar_ttr_s"] = mock_dist_m / 5.0                  # mock: closing at 5 m/s
 
-    now = datetime.now()
-    DISPLAY_DATA["time"] = now.strftime("%H:%M %p")
+    DISPLAY_DATA["time"] = datetime.now(CLOCK_TZ).strftime("%I:%M %p")
 
     if ticks == 100000:
         ticks = 0

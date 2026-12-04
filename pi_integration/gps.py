@@ -4,7 +4,10 @@ Python function declarations for GPS module, ran on Raspberry Pi
 Larger reads drain buffered data faster. update_rate_ms controls the requested GPS update rate.
 """
 
+import calendar
 import math
+import os
+import subprocess
 import time
 import serial
 
@@ -17,6 +20,8 @@ KNOTS_TO_KPH = 1.852    # RMC gives speed in knots
 MIN_SPEED_KPH = 1.5     # below this counts as stopped to prevent gps jitters, increase if reduce jitters at low speeds
 STALE_TIMEOUT = 3.0     # how long w/o rmc before data is invalid
 EARTH_RADIUS_KM = 6371.0
+CLOCK_SET_THRESHOLD_S = 2.0   # only touch the system clock if it is off by more than this
+AS_ROOT = [] if os.geteuid() == 0 else ["sudo", "-n"]   # Pi default user has passwordless sudo
 
 #PMTK314 sets which sentences the GPS outputs and how often (0 = off, 1 = every position update(fix), n = every nth position update up to 5)
 #field order: GLL, RMC, VTG, GGA, GSA, GSV, then 13 unused/reserved
@@ -66,6 +71,31 @@ def distance_km(lat1, lon1, lat2, lon2) -> float:
     return 2 * EARTH_RADIUS_KM * math.asin(math.sqrt(a))
 
 
+def rmc_utc_epoch(time_field: str, date_field: str) -> float:
+    """
+    - RMC time (hhmmss.sss) + date (ddmmyy), always UTC -> unix epoch seconds
+    - ex: 154512.000, 031226 -> 2026-12-03 15:45:12 UTC
+    - raises ValueError/IndexError if either field is empty or malformed
+    """
+    hh, mm, ss = int(time_field[0:2]), int(time_field[2:4]), float(time_field[4:])
+    day, month, year = int(date_field[0:2]), int(date_field[2:4]), 2000 + int(date_field[4:6])
+    return calendar.timegm((year, month, day, hh, mm, 0, 0, 0, 0)) + ss
+
+
+def set_system_clock(utc_epoch: float) -> bool:
+    """
+    - sets the Pi's system clock to utc_epoch (needs root: uses passwordless sudo)
+    - the Zero 2 W has no RTC, so without wifi/NTP the clock is wrong after every boot
+    - returns true on success
+    """
+    try:
+        r = subprocess.run([*AS_ROOT, "date", "-u", "-s", f"@{utc_epoch:.3f}"],
+                           capture_output=True, timeout=5)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 class GPSData:
     def __init__(self, speed=0.0, pace=0.0, dist=0.0, valid=False,
                  lat=0.0, lon=0.0, heading=0.0, sats=0, hdop=0.0):
@@ -78,6 +108,11 @@ class GPSData:
         self.heading = heading  #direction of travel in deg, 0 = N, 90 = E
         self.sats = sats        #number of satellites used (GGA)
         self.hdop = hdop        #HDOP: satellite geometry measure, not accuracy in metres (GGA)
+        #GPS time anchor: utc_epoch was the UTC time at time.monotonic() == utc_mono.
+        #current UTC = utc_epoch + (time.monotonic() - utc_mono), independent of the system clock.
+        #None until the first fix.
+        self.utc_epoch = None
+        self.utc_mono = None
 
 #insert hdop chart here later maybe
 
@@ -233,6 +268,7 @@ class PA1616D_GPS:
         # [3][4] lat + [5][6] lon 
         # [7] speed in knots 
         # [8] course in deg
+        # [1] UTC time hhmmss.sss + [9] UTC date ddmmyy
 
         f = self.rmc
         #checking if status is valid (A/V)
@@ -250,6 +286,13 @@ class PA1616D_GPS:
             d.valid = False
             self.last_point = None
             return d
+
+        #GPS time is only trusted with a fix (status A); a bad time field just skips the update
+        try:
+            d.utc_epoch = rmc_utc_epoch(f[1], f[9])
+            d.utc_mono = time.monotonic()
+        except (ValueError, IndexError):
+            pass
 
         #if below min speed treat as not moving due to gpa low speed jitters
         if speed < MIN_SPEED_KPH:

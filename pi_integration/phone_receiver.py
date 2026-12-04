@@ -70,7 +70,7 @@ class PhoneReceiver:
 
 async def main():
     #test: advertise and print nav data every second
-    rx = NavReceiver()
+    rx = PhoneReceiver()
     await rx.start()
     print(f"Advertising as {DEVICE_NAME}, waiting for phone...")
     try:

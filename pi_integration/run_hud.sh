@@ -1,6 +1,20 @@
 #!/bin/bash
-# Launches main.py on the Pi's display. Used by systemd/bikehud.service, also fine to run by hand.
-# Targets Raspberry Pi OS Lite (no desktop): SDL draws straight to HDMI through KMS/DRM.
+# Launches the full HUD (main.py) on the Pi's HDMI display.
+# This is what systemd/bikehud.service runs at boot. To run it by hand (no venv activation needed):
+#     cd ~/473_bikeHUD/pi_integration
+#     chmod +x run_hud.sh      # first time only
+#     ./run_hud.sh             # Ctrl+C to stop
+# If the boot service is set up, stop it first (systemctl --user stop bikehud): two copies would
+# fight over the display and the BLE connections.
+#
+# What it does:
+#   1. cd's into pi_integration/ (this script's folder), so it works from anywhere
+#   2. sets SDL_VIDEODRIVER=kmsdrm (draw on HDMI with no desktop) and SDL_AUDIODRIVER=dummy (no sound).
+#      Either can be overridden, e.g. over ssh -Y:  SDL_VIDEODRIVER=x11 ./run_hud.sh --window
+#   3. waits up to 30s after boot for the GPU's display device (/dev/dri/card*)
+#   4. runs main.py with the first venv it finds (venv, .venv, ../venv, ../.venv, ~/venv, ~/.venv),
+#      or system python3 if there is none (which won't have bleak/bless, so set up the venv).
+#      Extra arguments (like --window or --web) are passed through to main.py.
 
 cd "$(dirname "$(readlink -f "$0")")"
 
