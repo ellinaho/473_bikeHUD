@@ -3,7 +3,7 @@ package com.bikehud.app.ble
 import java.util.UUID
 
 /**
- * Nav packet format sent to the helmet, must match nav/nav_packet.py on the Pi.
+ * Nav packet format sent to the helmet, must match pi_integration/phone_packet.py on the Pi.
  * Layout (little endian): version u8, turn u8, dist_m u16, remaining_m u16, name_len u8, name UTF-8
  */
 object NavPacket {
