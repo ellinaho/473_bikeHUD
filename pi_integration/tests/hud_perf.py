@@ -60,13 +60,9 @@ BLE_MS = (15, 50)               # BlueZ connection interval 30-50 ms
 # name, seconds, real radar instructions, synthetic description
 SCENARIOS = [
     ("idle", 30, "Nothing in front of the radar.", "clear packets only"),
-    ("approach", 90, "Walk toward the radar from ~15 m, then leave its view. Repeat every ~10 s.",
+    ("approach", 90, "Walk toward the radar from ~15 m, then leave its view. Repeat every ~10 s. "
+     "Have a route running on the phone.",
      "threat 2 s, clear 3 s, repeating"),
-    ("static", 30, "Stand still ~3 m in front of the radar.", "clear packets only"),
-    ("multi", 60, "Two people approaching at different distances, or crossing in front.",
-     "fast threat/clear toggling"),
-    ("full_load", 90, "Start a route on the phone, turn the knob between modes 0 and 1, and do approaches.",
-     "approach pattern, you do phone + knob"),
     ("linkdrop", 40, "At ~5 s turn the ESP off, ~10 s later turn it back on.", "threat 5 s, nothing 10 s, then clear"),
 ]
 

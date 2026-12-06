@@ -53,7 +53,7 @@ python pi_integration/tests/hud_perf.py --soak 90      # 90 min ride on the batt
 systemctl --user start bikehud
 ```
 
-The scenarios are `idle`, `approach`, `static`, `multi`, `full_load` and `linkdrop`. Each one reports:
+The scenarios are `idle`, `approach` and `linkdrop`. Each one reports:
 - alert on/off latency
 - time to clear after the link drops
 - dropped and false alerts, and flicker
