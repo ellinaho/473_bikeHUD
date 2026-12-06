@@ -191,6 +191,9 @@ def forward_radar_data():
                 if raw:
                     ser_esp.write(raw)
                     total_bytes += len(raw)
+            else:
+                # don't spin, so the other threads (and their timestamps) aren't held up
+                time.sleep(0.001)
 
             now = time.monotonic()
             if now - last_report >= 2.0:
