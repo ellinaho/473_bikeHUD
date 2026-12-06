@@ -15,31 +15,40 @@ The ESP and BLE parts are estimates and aren't measured here:
 
 ```bash
 pip install pytest
-python -m pytest pi_integration/tests -v
-BIKEHUD_REAL_DISPLAY=1 python -m pytest pi_integration/tests -v   # on the Pi's real screen, stop the service first
+python -m pytest pi_integration/tests -v -s
+BIKEHUD_REAL_DISPLAY=1 python -m pytest pi_integration/tests -v -s   # on the Pi's real screen, stop the service first
 ```
 
-The tests run the real main loop and the real radar decoder, with a fake ESP sending packets at 10 Hz.
+There are two tests, and the run takes about 1.5 min.
 
-| Test | What it checks |
+**`test_decoder`** checks the packet decoding:
+- 13, 16 and 20 byte packets
+- clear packets
+- short packets are ignored
+- radar comes out of the queue before other events
+
+**`test_radar_latency`** runs the real main loop and the real radar decoder under load like the real HUD: GPS and nav updates, knob changes, and threads waking up like the real workers. A fake ESP sends a scripted radar timeline at 10 Hz in these phases:
+
+| Phase | What happens |
 |---|---|
-| decoder tests | packet sizes, clear packets, short packets ignored, radar first in the queue |
-| `radar_only` | alert on/off latency |
-| `with_gps_and_nav` | same, while GPS and nav updates also redraw the screen |
-| `with_worker_load` | same, with threads waking up like the real workers |
-| `with_cpu_stress` | worst case: two threads running Python nonstop (own limit, default 150 ms) |
-| `burst_packets` | several packets arriving at once, like one BLE event |
-| `each_mode` | alert shows in modes 0, 1 and 2 |
-| `single_packet_threat` | a one-frame threat still reaches the screen |
-| `no_alert_from_clear_packets` | no false alert |
-| `alert_clears_when_radar_link_drops` | alert clears 0.5 s after the radar goes quiet, not before |
-| `alert_comes_back_after_link_returns` | normal latency after a dropout |
+| `quiet` | clear packets only |
+| `normal` | threat and clear switching |
+| `bursts` | 2-4 packets at once, like one BLE event |
+| `one_frame` | threats that last a single radar frame |
+| `mode2` | normal switching in knob mode 2 |
+| `link_drop` | the radar goes quiet mid-alert, then comes back |
 
-The p95 limit defaults to 67 ms (two frames at 30 fps). These env variables change the settings:
-- `BIKEHUD_LATENCY_SAMPLES`: on/off cycles per test (default 20)
+Every packet and frame is logged, and the test fails if:
+- the p95 from packet to frame is over the limit (default 67 ms, two frames at 30 fps)
+- a threat never reaches the screen
+- the alert comes on after a clear packet
+- the alert doesn't clear 0.5 s after the radar goes quiet, or clears before that
+
+These env variables change the settings:
+- `BIKEHUD_LATENCY_SAMPLES`: on/off cycles in the normal phase (default 20)
 - `BIKEHUD_LATENCY_BUDGET_MS`: the p95 limit in ms
-- `BIKEHUD_STRESS_BUDGET_MS`: the limit for the CPU stress test
-- `BIKEHUD_LATENCY_CSV`: a file to append every sample to
+- `BIKEHUD_CPU_STRESS=1`: replaces the worker load with two threads running Python nonstop (worst case)
+- `BIKEHUD_LATENCY_CSV`: a file to write every sample to
 
 ## hud_perf.py (on the Pi, full product running)
 
