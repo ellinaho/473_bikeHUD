@@ -73,3 +73,31 @@ The scenarios are `idle`, `approach` and `linkdrop`. Each one reports:
 The summary ends with an estimate of the total time from a vehicle appearing to the alert on screen, and a PASS/FAIL list. The limits are in `REQUIREMENTS` at the top of `hud_perf.py` (placeholders for now). Results are saved to `perf_<time>/`.
 
 Run `--synthetic` before and after a change to compare it with the same input every time.
+
+## BLE latency (ESP -> Pi) with the laptop bridge
+
+The ESP prints `THREAT_DETECTED` / `CLEAR` over USB at the moment it sends the BLE packet.
+- `bridge.py --log` saves those lines with the laptop's time in ms.
+- `hud_perf.py` saves when each packet arrives on the Pi, in the Pi's time in ms.
+- `bridge.py --pi` measures the offset between the two clocks every 10 s, with UDP pings to `hud_perf.py` (via `clock_ping.py`).
+- `join_latency.py` lines the logs up.
+
+The laptop and the Pi need to be on the same Wi-Fi.
+
+```bash
+# pi
+systemctl --user stop bikehud
+python pi_integration/tests/hud_perf.py
+
+# laptop (radar + ESP plugged in)
+python esp_integration/bridge.py --log esp_log.csv --pi <pi address>
+
+# after the run, copy esp_log.csv to the pi, then on the pi:
+python pi_integration/tests/join_latency.py --esp esp_log.csv --pi perf_<time>
+```
+
+It prints the BLE, Pi and ESP-to-screen latency for every alert change, and saves `legs.csv` in the perf folder.
+
+How accurate it is:
+- **Clock offset:** about ±(best round trip / 2), printed at the top.
+- **USB serial:** the laptop sees each ESP line a few ms late, so the BLE numbers read slightly low.

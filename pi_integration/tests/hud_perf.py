@@ -16,13 +16,17 @@ Run on the Pi from the repo root, with the service stopped:
   python pi_integration/tests/hud_perf.py --only approach,linkdrop --no-prompt
 
 Results go to perf_<time>/ (summary.txt, alerts.csv, radar.csv, system.csv).
+radar.csv and alerts.csv have pi_ms (epoch ms) so join_latency.py can line them up with the
+ESP log from bridge.py --log. This script answers the bridge's clock pings on udp 5005.
 Exit code is 1 if a requirement fails.
 """
 
 import argparse
 import csv
 import os
+import multiprocessing
 import queue
+import socket
 import random
 import struct
 import subprocess
@@ -102,8 +106,10 @@ class Perf:
         self.first_flip = threading.Event()
         self.stop = threading.Event()
         self.radar = []            # (t, threat, scenario)
+        self.radar_rx = []         # (pi_ms, threat, scenario), stamped when the ble packet arrives
+        self.flip_ms = None
         self.flips = []            # (t, alert visible, scenario), only when it changes
-        self.alerts = []           # (scenario, kind, latency_ms, wall time)
+        self.alerts = []           # (scenario, kind, latency_ms, pi_ms of the frame)
         self.alert_lengths = {}
         self.render_ms = {}
         self.system = []
@@ -128,6 +134,7 @@ class Perf:
         def flip():
             real_flip()
             perf.flip_t = time.monotonic()
+            perf.flip_ms = time.time() * 1000
             perf.first_flip.set()
         mp(pygame.display, "flip", flip)
 
@@ -139,6 +146,14 @@ class Perf:
             real_render(disp)
             perf.after_render(t0)
         mp(display.SixVisionDisplay, "render", render)
+
+        real_on_radar = ble_watchdog.BLEWatchdog.on_radar
+
+        def on_radar(wd, sender, data):
+            if len(data) >= 13:
+                perf.radar_rx.append((round(time.time() * 1000, 1), int(data[12] != 0), perf.scenario))
+            real_on_radar(wd, sender, data)
+        mp(ble_watchdog.BLEWatchdog, "on_radar", on_radar)
 
         real_quit = display.SixVisionDisplay.should_quit
         mp(display.SixVisionDisplay, "should_quit", lambda d: self.stop.is_set() or real_quit(d))
@@ -179,7 +194,7 @@ class Perf:
         if visible == self.alert_on:
             return
         self.flips.append((flip_t, visible, sc))
-        wall = time.strftime("%H:%M:%S")
+        wall = round(self.flip_ms, 1)
         if visible:
             if first_on is not None:
                 self.alerts.append((sc, "on", round((flip_t - first_on) * 1000, 2), wall))
@@ -298,8 +313,8 @@ class Perf:
                 w = csv.writer(f)
                 w.writerow(header)
                 w.writerows(rows)
-        write("alerts.csv", ["scenario", "kind", "latency_ms", "wall_time"], self.alerts)
-        write("radar.csv", ["t", "threat", "scenario"], [(round(t, 4), int(v), s) for t, v, s in self.radar])
+        write("alerts.csv", ["scenario", "kind", "latency_ms", "pi_ms"], self.alerts)
+        write("radar.csv", ["pi_ms", "threat", "scenario"], self.radar_rx)
         if self.system:
             write("system.csv", list(self.system[0]), [list(r.values()) for r in self.system])
 
@@ -402,6 +417,19 @@ class Perf:
         return failed
 
 
+def clock_server():
+    """Answers bridge.py's clock pings with this pi's time, so the two logs can be lined up."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("0.0.0.0", 5005))
+    except OSError as e:
+        print(f"[PERF] clock server off: {e}", flush=True)
+        return
+    while True:
+        _, addr = sock.recvfrom(16)
+        sock.sendto(struct.pack("<d", time.time()), addr)
+
+
 def drive(perf, scenarios, prompt):
     try:
         if not perf.first_flip.wait(30):
@@ -454,6 +482,9 @@ def run():
     perf.install(mp)
     sys.argv = ["main.py"] + (["--window"] if args.window else [])
 
+    # own process so it answers right away instead of waiting on the hud for the GIL
+    clock = multiprocessing.Process(target=clock_server, daemon=True)
+    clock.start()
     threading.Thread(target=perf.sample_system, daemon=True).start()
     threading.Thread(target=drive, args=(perf, scenarios, not args.no_prompt), daemon=True).start()
     failed = 0
@@ -463,6 +494,7 @@ def run():
         perf.stop.set()
         for obj, name, val in reversed(patched):
             setattr(obj, name, val)
+        clock.terminate()
         failed = perf.report(args.out, scenarios)
     sys.exit(1 if failed else 0)
 

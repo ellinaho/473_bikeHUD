@@ -1,4 +1,8 @@
+import argparse
+import csv
+import os
 import serial
+import subprocess
 import threading
 import time
 import sys
@@ -12,6 +16,44 @@ DATA_BAUD = 921600
 ESP_BAUD = 921600
 
 running = True
+
+# latency logging (optional)
+#   --log FILE  save every ESP decision (THREAT_DETECTED / CLEAR) with laptop time in ms
+#   --pi HOST   also log the laptop -> pi clock offset every 10 s (runs clock_ping.py,
+#               hud_perf.py on the pi answers on udp 5005)
+ap = argparse.ArgumentParser()
+ap.add_argument("--log", help="csv file for ESP decisions + clock offsets")
+ap.add_argument("--pi", help="pi address, for the clock offset")
+args = ap.parse_args()
+
+log_lock = threading.Lock()
+log_file = open(args.log, "w", newline="") if args.log else None
+log_csv = csv.writer(log_file) if log_file else None
+if log_csv:
+    log_csv.writerow(["laptop_ms", "event", "dist_m", "pi_offset_ms", "rtt_ms"])
+
+
+def log_row(*row):
+    if log_csv:
+        with log_lock:
+            log_csv.writerow(row)
+            log_file.flush()
+
+
+def read_pi_offsets():
+    """Runs clock_ping.py in its own process and logs each offset it prints."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clock_ping.py")
+    proc = subprocess.Popen([sys.executable, script, args.pi], stdout=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        parts = line.split()
+        if parts[0] == "none":
+            print("[CLOCK]", line.strip()[5:])
+        else:
+            log_row(parts[0], "OFFSET", "", parts[1], parts[2])
+        if not running:
+            break
+    proc.terminate()
+
 
 # Commands that should be forwarded to the radar CLI.
 CLI_COMMANDS = (
@@ -83,6 +125,7 @@ def forward_esp_commands():
             chunk = ser_esp.read(ser_esp.in_waiting or 1)
             if not chunk:
                 continue
+            t_line = time.time()   # when the end of the line got here
 
             line_buffer.extend(chunk)
 
@@ -98,6 +141,12 @@ def forward_esp_commands():
                     continue
 
                 command = line.split()[0]
+
+                # the esp prints this right when it sends the radar packet over ble
+                if log_csv and command in ("THREAT_DETECTED", "CLEAR"):
+                    dist = line.rsplit(" ", 1)[-1] if command == "THREAT_DETECTED" else ""
+                    log_row(f"{t_line * 1000:.1f}", command, dist, "", "")
+                    continue
 
                 if command in CLI_COMMANDS:
                     print(f"\n[ESP32 -> RADAR CLI] {line}")
@@ -159,6 +208,8 @@ threads = [
     threading.Thread(target=read_radar_cli, daemon=True),
     threading.Thread(target=forward_radar_data, daemon=True),
 ]
+if args.pi:
+    threads.append(threading.Thread(target=read_pi_offsets, daemon=True))
 
 for thread in threads:
     thread.start()
@@ -173,9 +224,10 @@ except KeyboardInterrupt:
 finally:
     running = False
 
-    for port in (ser_cli, ser_data, ser_esp):
+    for port in (ser_cli, ser_data, ser_esp, log_file):
         try:
-            port.close()
+            if port is not None:
+                port.close()
         except Exception:
             pass
 
