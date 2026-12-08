@@ -34,10 +34,29 @@ CHEVRON = (150, 150, 150)        # the < > hints around the mode icon
 RING_GREEN = (50, 102, 64)       # normal ring
 RING_THREAT = (88, 44, 42)       # ring while a threat is showing (dull brick)
 THREAT_RED = (206, 86, 74)       # threat text + direction marker (soft coral, not alarm red)
-PLACEHOLDER = (120, 120, 120)    # stand-in turn arrows
+PLACEHOLDER = (120, 120, 120)    # unknown turn type
 
 # assets path
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+# turn name (TURN_NAMES) -> icon in assets
+TURN_ICONS = {
+    "straight": "straight.svg",
+    "left": "turnLeft.svg",
+    "right": "turnRight.svg",
+    "slight left": "turn_slight_left.svg",
+    "slight right": "turn_slight_right.svg",
+    "sharp left": "turn_sharp_left.svg",
+    "sharp right": "turn_sharp_right.svg",
+    "u-turn": "u_turn_left.svg",
+    "roundabout": "roundabout_right.svg",
+    "arrive": "sports_score.svg",
+    "fork left": "fork_left.svg",
+    "fork right": "fork_right.svg",
+    "merge": "merge.svg",
+    "ramp left": "ramp_left.svg",
+    "ramp right": "ramp_right.svg",
+}
 
 # Hard-coded mock values until real data is wired in
 # Used as default in mock mode as well
@@ -51,7 +70,7 @@ DISPLAY_DATA = {
     "bottom": None,          # what's small at the bottom: "nav" | "info" | None
     "nav_valid": False,
     "turn_distance": "0 ft",
-    "turn_direction": None,
+    "turn": TURN_NONE,       # turn type code from the phone
     "time": "4:00 pm",
     "radar_alert": False,
     "radar_alert_angle": 0,
@@ -384,27 +403,27 @@ class SixVisionDisplay:
 
     # ---------- nav ----------
 
-    def turn_icon(self, direction, size):
-        """
-        ISHAN TODO: placeholder for the turn arrow pics. Swap the body for the real art, e.g.
-        load_svg(f"turn_{direction}.svg", size), keeping the cache. direction is "left",
-        "right" or None (more turn types later, ask Alden); size is the height in px.
-        """
-        key = (direction, size)
+    def turn_icon(self, turn, size):
+        """Arrow for a turn type code, size is the height in px. Unknown codes get a '?' box."""
+        key = (turn, size)
         if key not in self._turn_icons:
-            surf = pygame.Surface((size, size), pygame.SRCALPHA)
-            pygame.draw.rect(surf, PLACEHOLDER, surf.get_rect(), max(1, size // 14),
-                             border_radius=size // 6)
-            font = pygame.font.Font(self._display_bold, int(size * 0.55))
-            label = font.render({"left": "L", "right": "R"}.get(direction, "?"), True, PLACEHOLDER)
-            surf.blit(label, label.get_rect(center=(size / 2, size / 2)))
+            icon = TURN_ICONS.get(TURN_NAMES.get(turn))
+            if icon:
+                surf = load_svg(icon, size)
+            else:
+                surf = pygame.Surface((size, size), pygame.SRCALPHA)
+                pygame.draw.rect(surf, PLACEHOLDER, surf.get_rect(), max(1, size // 14),
+                                 border_radius=size // 6)
+                font = pygame.font.Font(self._display_bold, int(size * 0.55))
+                label = font.render("?", True, PLACEHOLDER)
+                surf.blit(label, label.get_rect(center=(size / 2, size / 2)))
             self._turn_icons[key] = surf
         return self._turn_icons[key]
 
     def nav_parts(self, vfont, ufont, icon_size):
         """Row parts for '[arrow] 350 ft'."""
         value, _, units = DISPLAY_DATA["turn_distance"].partition(" ")
-        return [("img", self.turn_icon(DISPLAY_DATA["turn_direction"], icon_size))] + \
+        return [("img", self.turn_icon(DISPLAY_DATA["turn"], icon_size))] + \
             self.value_units(value, units, vfont, ufont)
 
     def draw_nav_big(self, s):
@@ -571,20 +590,14 @@ def update_display_data(state=None):
             DISPLAY_DATA["trip_mi"] = float(getattr(state.gps, "dist", 0.0)) * KM_TO_MI
 
         if nav_fresh and state.nav and getattr(state.nav, "valid", False):
-            turn_code = getattr(state.nav, "turn", 0)
-            turn_name = TURN_NAMES.get(turn_code, "").lower()
-            if "left" in turn_name:
-                DISPLAY_DATA["turn_direction"] = "left"
-            elif "right" in turn_name:
-                DISPLAY_DATA["turn_direction"] = "right"
-            else:
-                DISPLAY_DATA["turn_direction"] = None
+            turn_code = getattr(state.nav, "turn", TURN_NONE)
+            DISPLAY_DATA["turn"] = turn_code
             DISPLAY_DATA["nav_valid"] = turn_code != TURN_NONE
             DISPLAY_DATA["turn_distance"] = format_imperial(int(getattr(state.nav, "dist", 0)))
         else:
             DISPLAY_DATA["nav_valid"] = False
             DISPLAY_DATA["turn_distance"] = "0 ft"
-            DISPLAY_DATA["turn_direction"] = None
+            DISPLAY_DATA["turn"] = TURN_NONE
 
         # only trust radar data that is fresh; a dropped link must not leave a stale alert on screen
         radar_fresh = bool(state.radar_time) and now - state.radar_time < RADAR_STALE_S
@@ -624,7 +637,7 @@ def update_display_data(state=None):
     if (ticks % 25) == 0:
         if mock_turn_ft == 0:
             mock_turn_ft = 500
-            DISPLAY_DATA["turn_direction"] = "left" if DISPLAY_DATA["turn_direction"] == "right" else "right"
+            DISPLAY_DATA["turn"] = DISPLAY_DATA["turn"] % 15 + 1   # cycle through all turn types
 
         mock_turn_ft -= 50
         DISPLAY_DATA["turn_distance"] = f"{mock_turn_ft} ft"
