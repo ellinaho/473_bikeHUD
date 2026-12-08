@@ -1,17 +1,44 @@
+import os
 import serial
 import threading
 import time
 import sys
 
-RADAR_CLI_PORT = "/dev/cu.usbserial-0136FE950"   # Radar CLI, 115200 baud
-RADAR_DATA_PORT = "/dev/cu.usbserial-0136FE951"  # Radar binary output, 921600 baud
-ESP32_PORT = "/dev/cu.wchusbserial130"        # ESP32 USB serial (custom PCB, CP2102N)
+# Serial ports. Defaults depend on where the bridge runs; any of them can be
+# overridden with an environment variable of the same name, e.g.
+#   RADAR_CLI_PORT=/dev/ttyUSB1 python3 bridge.py
+if sys.platform == "darwin":
+    # Laptop: radar over USB, ESP32 over its USB cable
+    # (comment out BRIDGE_OVER_PI_UART in radar.cpp for this setup)
+    _defaults = {
+        "RADAR_CLI_PORT": "/dev/cu.usbserial-0136FE950",
+        "RADAR_DATA_PORT": "/dev/cu.usbserial-0136FE951",
+        "ESP32_PORT": "/dev/cu.wchusbserial130",
+    }
+else:
+    # Pi Zero W: radar on the Pi's USB port (it shows up as two serial ports;
+    # check with `ls -l /dev/serial/by-id`), ESP32 on the Pi's UART
+    # (GPIO14 TX -> ESP IO26, GPIO15 RX <- ESP IO25). /dev/serial0 is that UART.
+    _defaults = {
+        "RADAR_CLI_PORT": "/dev/ttyUSB0",
+        "RADAR_DATA_PORT": "/dev/ttyUSB1",
+        "ESP32_PORT": "/dev/serial0",
+    }
+
+RADAR_CLI_PORT = os.environ.get("RADAR_CLI_PORT", _defaults["RADAR_CLI_PORT"])     # Radar CLI, 115200 baud
+RADAR_DATA_PORT = os.environ.get("RADAR_DATA_PORT", _defaults["RADAR_DATA_PORT"])  # Radar binary output, 921600 baud
+ESP32_PORT = os.environ.get("ESP32_PORT", _defaults["ESP32_PORT"])                 # ESP32 link
 
 CLI_BAUD = 115200
 DATA_BAUD = 921600
-ESP_BAUD = 921600
+ESP_BAUD = 921600   # must match BRIDGE_BAUD in radar.cpp
 
 running = True
+
+# Every reader thread blocks in read() until bytes arrive (no polling), so the bridge
+# idles near 0% CPU on a Pi Zero. read() returns as soon as data shows up; this timeout
+# only limits how long a thread waits before re-checking `running` on shutdown.
+READ_TIMEOUT_S = 0.5
 
 # Commands that should be forwarded to the radar CLI.
 CLI_COMMANDS = (
@@ -45,13 +72,13 @@ CLI_COMMANDS = (
 
 try:
     ser_cli = serial.Serial(
-        RADAR_CLI_PORT, CLI_BAUD, timeout=0.02
+        RADAR_CLI_PORT, CLI_BAUD, timeout=READ_TIMEOUT_S
     )
     ser_data = serial.Serial(
-        RADAR_DATA_PORT, DATA_BAUD, timeout=0.02
+        RADAR_DATA_PORT, DATA_BAUD, timeout=READ_TIMEOUT_S
     )
     ser_esp = serial.Serial(
-        ESP32_PORT, ESP_BAUD, timeout=0.02,
+        ESP32_PORT, ESP_BAUD, timeout=READ_TIMEOUT_S,
         write_timeout=1
     )
 
@@ -90,6 +117,7 @@ def esp_write(data):
 def forward_esp_commands():
     """Read ESP32 text output and forward recognized CLI commands."""
     line_buffer = bytearray()
+    last_status = None   # "CLEAR" or "THREAT_DETECTED": print those only when they change
 
     while running:
         try:
@@ -119,6 +147,11 @@ def forward_esp_commands():
                     print(f"\n[ESP32 -> RADAR CLI] {line}")
                     ser_cli.write((line + "\r\n").encode("utf-8"))
                     ser_cli.flush()
+                elif command in ("CLEAR", "THREAT_DETECTED"):
+                    # sent every frame; printing 10 lines/s costs real CPU on a Zero
+                    if command != last_status:
+                        print(f"[ESP32] {line}")
+                        last_status = command
                 else:
                     print(f"[ESP32] {line}")
 
@@ -151,13 +184,13 @@ def forward_radar_data():
 
     while running:
         try:
-            waiting = ser_data.in_waiting
-
-            if waiting:
-                raw = ser_data.read(min(waiting, 4096))
-                if raw:
-                    esp_write(raw)
-                    total_bytes += len(raw)
+            # Blocks until at least 1 byte arrives, then takes everything already
+            # buffered. (The old loop polled in_waiting with no sleep: a busy loop
+            # that kept one CPU core at 100%.)
+            raw = ser_data.read(ser_data.in_waiting or 1)
+            if raw:
+                esp_write(raw)
+                total_bytes += len(raw)
 
             now = time.monotonic()
             if now - last_report >= 2.0:

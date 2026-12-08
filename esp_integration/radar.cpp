@@ -3,11 +3,27 @@
 #include <math.h>
 
 // ==============================================================================
-// 473_bikeHUD HARDWARE TOGGLE
-// Leave this uncommented while testing with the Python script on the laptop.
-// COMMENT THIS OUT WHEN THE PCB ARRIVES AND THE RADAR IS WIRED TO THE ESP32!
-#define USE_USB_BRIDGE 
+// 473_bikeHUD HARDWARE TOGGLES
+// USE_BRIDGE: the radar is plugged into a computer (Pi Zero W or laptop) over USB,
+//   and bridge.py on that computer relays it to the ESP32: radar frames go to the ESP,
+//   and the ESP's config commands go back to the radar.
+//   Comment it out only if the radar is wired straight to the ESP32's UART pins.
+// BRIDGE_OVER_PI_UART: the bridge computer is the Pi Zero W, wired to the ESP32's
+//   UART on J2 (IO26 = ESP RX <- Pi TX, IO25 = ESP TX -> Pi RX, GND to GND).
+//   Comment it out to bridge from a laptop over the ESP32's USB cable instead.
+#define USE_BRIDGE
+#define BRIDGE_OVER_PI_UART
 // ==============================================================================
+
+#define BRIDGE_BAUD   921600   // must match ESP_BAUD in bridge.py
+#define PI_UART_RX    26       // J2 pin 8, from Pi GPIO14 (TX)
+#define PI_UART_TX    25       // J2 pin 7, to Pi GPIO15 (RX)
+
+#ifdef BRIDGE_OVER_PI_UART
+#define BRIDGE Serial2         // hardware UART2 on IO26/IO25; USB Serial stays free for debug logs
+#else
+#define BRIDGE Serial          // USB serial to the laptop
+#endif
 
 // --- ESP32 Hardware Pins (Used only when PCB arrives) ---
 #define RADAR_CLI_RX  16  
@@ -204,14 +220,14 @@ static VehicleThreat confirmThreat(const Cluster& c) {
 // CONFIGURATION SENDER
 // ---------------------------------------------------------
 void sendRadarConfiguration() {
-#ifdef USE_USB_BRIDGE
+#ifdef USE_BRIDGE
     // Uses the Python script to bounce commands to the radar
-    Serial.println("ESP32_READY");
+    BRIDGE.println("ESP32_READY");
     for (size_t i = 0; i < NUM_CONFIG_COMMANDS; i++) {
-        Serial.println(RADAR_CONFIG_COMMANDS[i]);
+        BRIDGE.println(RADAR_CONFIG_COMMANDS[i]);
         delay(200);
     }
-    Serial.println("CONFIG_SENT");
+    BRIDGE.println("CONFIG_SENT");
 #else
     // Sends commands directly to the physical radar via hardware TX/RX pins
     Serial.println("[RADAR] Sending config to physical CLI port...");
@@ -223,7 +239,7 @@ void sendRadarConfiguration() {
 #endif
 }
 
-#ifdef USE_USB_BRIDGE
+#ifdef USE_BRIDGE
 // ---------------------------------------------------------
 // CONFIG REQUEST FROM BRIDGE
 // bridge.py sends this token when it starts, so the ESP re-sends the radar
@@ -249,7 +265,7 @@ static bool isConfigRequest(uint8_t b) {
 // Drop whatever arrived while we were busy sending config (e.g. a duplicate
 // request from the bridge), so it doesn't trigger a second config send.
 static void drainSerialInput() {
-    while (Serial.available() > 0) Serial.read();
+    while (BRIDGE.available() > 0) BRIDGE.read();
     cfgRequestMatch = 0;
 }
 #endif
@@ -261,9 +277,14 @@ void setupRadarHardware() {
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
 
-#ifdef USE_USB_BRIDGE
-    // We only need the main USB serial when routing through the laptop
-    Serial.setRxBufferSize(16384);
+#ifdef USE_BRIDGE
+#ifdef BRIDGE_OVER_PI_UART
+    // UART link to the Pi Zero W. setRxBufferSize() must come before begin().
+    BRIDGE.setRxBufferSize(16384);
+    BRIDGE.begin(BRIDGE_BAUD, SERIAL_8N1, PI_UART_RX, PI_UART_TX);
+#else
+    // USB serial to the laptop: opened at 921600 with a 16 KB RX buffer in esp_main.c
+#endif
     delay(3000);
 #else
     // Initialize the two physical UART ports for the PCB
@@ -275,7 +296,7 @@ void setupRadarHardware() {
 
     sendRadarConfiguration();
 
-#ifdef USE_USB_BRIDGE
+#ifdef USE_BRIDGE
     drainSerialInput();
 #endif
 }
@@ -361,9 +382,9 @@ void processRadarPacket(const uint8_t* data, size_t length) {
     if (primaryThreat.isValid) {
         digitalWrite(LED_PIN, HIGH);
         
-#ifdef USE_USB_BRIDGE
-        Serial.print("THREAT_DETECTED Dist: ");
-        Serial.println(primaryThreat.distance_m);
+#ifdef USE_BRIDGE
+        BRIDGE.print("THREAT_DETECTED Dist: ");
+        BRIDGE.println(primaryThreat.distance_m);
 #else
         // Only print debug info if we aren't using the USB bridge 
         // (printing this mid-stream can confuse the Python script)
@@ -373,8 +394,8 @@ void processRadarPacket(const uint8_t* data, size_t length) {
 #endif
     } else {
         digitalWrite(LED_PIN, LOW);
-#ifdef USE_USB_BRIDGE
-        Serial.println("CLEAR");
+#ifdef USE_BRIDGE
+        BRIDGE.println("CLEAR");
 #endif
     }
 
@@ -433,10 +454,10 @@ void receiveRadarByte(uint8_t value) {
 // ---------------------------------------------------------
 void readRadarTask(void *pvParameters) {
     for (;;) {
-#ifdef USE_USB_BRIDGE
+#ifdef USE_BRIDGE
         // Read binary data funneled down the laptop USB cable
-        while (Serial.available() > 0) {
-            uint8_t value = (uint8_t)Serial.read();
+        while (BRIDGE.available() > 0) {
+            uint8_t value = (uint8_t)BRIDGE.read();
             if (isConfigRequest(value)) {
                 // bridge.py (re)started: resend config, then resync on the next frame
                 resetPacketParser();
