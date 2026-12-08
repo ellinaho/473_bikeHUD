@@ -40,6 +40,11 @@ running = True
 # only limits how long a thread waits before re-checking `running` on shutdown.
 READ_TIMEOUT_S = 0.5
 
+# The ESP prints CLEAR / THREAT_DETECTED once per radar frame (~10 Hz), the same rate it
+# sends packets to the HUD over BLE. Every line is printed, so the terminal shows that rate.
+# BRIDGE_VERBOSE=0 prints only when it changes between CLEAR and THREAT (less log spam).
+VERBOSE = os.environ.get("BRIDGE_VERBOSE", "1") == "1"
+
 # Commands that should be forwarded to the radar CLI.
 CLI_COMMANDS = (
     "sensorStop",
@@ -148,8 +153,7 @@ def forward_esp_commands():
                     ser_cli.write((line + "\r\n").encode("utf-8"))
                     ser_cli.flush()
                 elif command in ("CLEAR", "THREAT_DETECTED"):
-                    # sent every frame; printing 10 lines/s costs real CPU on a Zero
-                    if command != last_status:
+                    if VERBOSE or command != last_status:
                         print(f"[ESP32] {line}")
                         last_status = command
                 else:
