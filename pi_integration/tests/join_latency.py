@@ -2,14 +2,17 @@
 Lines up the bridge log (bridge.py --log, on the pi zero w) with the HUD log (hud_perf.py,
 on the pi zero 2 w) and prints the latency of each step for every alert change:
 
-  approach starts  -->  frame arrives  -->  esp answer  --ble-->  HUD gets packet  -->  on screen
-  (first frame with      (FRAME row)        (THREAT_DETECTED       (radar.csv)            (alerts.csv)
-   approaching points)                       / CLEAR row)
+  detecting frame arrives  -->  esp answer  --ble-->  HUD gets packet  -->  on screen
+  (FRAME row)                   (THREAT_DETECTED       (radar.csv)            (alerts.csv)
+                                 / CLEAR row)
 
-  filter    first approaching frame -> THREAT_DETECTED. the esp waits ~0.5 s on purpose
   esp       frame -> esp answer for the same frame (uart both ways + esp parsing)
   ble       esp answer -> HUD pi gets the packet
   hud       HUD pi gets the packet -> alert drawn
+  latency   detecting frame -> alert drawn (esp + ble + hud)
+
+Also printed, not part of latency:
+  detect    first approaching frame -> THREAT_DETECTED. the esp's approach filter waits ~0.5 s on purpose
 
 The two pis have different clocks. bridge.py --pi measures the offset between them
 every 10 s, and this script uses the closest measurement for each event.
@@ -125,7 +128,10 @@ def main():
     rows, lost = [], 0
     for t, state in changes(esp)[1:]:   # the first row is the starting state, not a change
         start = approach_start(frames, frame_times, t) if state else None
-        filt = round(t - start, 1) if start is not None else ""
+        detect = round(t - start, 1) if start is not None else ""
+        i = bisect.bisect_right(frame_times, t) - 1
+        frame_t = frame_times[i] if i >= 0 and t - frame_times[i] <= FRAME_MS else None
+        esp_step = round(t - frame_t, 1) if frame_t is not None else ""
         ble = hud = total = ""
         if args.pi:
             esp_pi = to_pi(t)
@@ -137,14 +143,14 @@ def main():
                 scr = first_after(screen, rx, state)
                 if scr:
                     hud = round(scr - rx, 1)
-                    if start is not None:
-                        total = round(scr - to_pi(start), 1)
-        rows.append((round(t, 1), "on" if state else "off", filt, ble, hud, total))
+                    if frame_t is not None:
+                        total = round(scr - to_pi(frame_t), 1)
+        rows.append((round(t, 1), "on" if state else "off", detect, esp_step, ble, hud, total))
 
     out_dir = args.pi or os.path.dirname(os.path.abspath(args.bridge))
     with open(os.path.join(out_dir, "legs.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["bridge_ms", "change", "filter_ms", "ble_ms", "hud_ms", "approach_to_screen_ms"])
+        w.writerow(["bridge_ms", "change", "detect_ms", "esp_ms", "ble_ms", "hud_ms", "latency_ms"])
         w.writerows(rows)
 
     gaps = [b - a for a, b in zip(frame_times, frame_times[1:])]
@@ -157,17 +163,23 @@ def main():
         offs = [o[1] for o in offsets]
         print(f"clock offset: {len(offsets)} measurements, drift {max(offs) - min(offs):.1f} ms, "
               f"best rtt {min(rtts):.1f} ms (error about +/- {min(rtts) / 2:.1f} ms)")
-    for kind in ("on", "off"):
-        sel = [r for r in rows if r[1] == kind]
-        print(f"\nalert {kind} ({len(sel)} changes)")
-        if kind == "on":
-            print(f"  filter     approach -> esp alert   {fmt([r[2] for r in sel if r[2] != ''])}")
-        if args.pi:
-            print(f"  ble        esp -> HUD pi           {fmt([r[3] for r in sel if r[3] != ''])}")
-            print(f"  hud        HUD pi -> screen        {fmt([r[4] for r in sel if r[4] != ''])}")
-        if kind == "on" and args.pi:
-            print(f"  total      approach -> screen      {fmt([r[5] for r in sel if r[5] != ''])}")
-    neg = sum(1 for r in rows if r[3] != "" and r[3] < 0)
+    def col(sel, k):
+        return [r[k] for r in sel if r[k] != ""]
+
+    on = [r for r in rows if r[1] == "on"]
+    off = [r for r in rows if r[1] == "off"]
+    print(f"\nalert on ({len(on)} alerts)")
+    print(f"  esp        frame -> esp alert      {fmt(col(on, 3))}")
+    if args.pi:
+        print(f"  ble        esp -> HUD pi           {fmt(col(on, 4))}")
+        print(f"  hud        HUD pi -> drawn         {fmt(col(on, 5))}")
+        print(f"  LATENCY    detection -> drawn      {fmt(col(on, 6))}")
+    print(f"  (detect    approach -> esp alert   {fmt(col(on, 2))}, filter wait, not in latency)")
+    if args.pi:
+        print(f"\nalert off ({len(off)} clears)")
+        print(f"  ble        esp -> HUD pi           {fmt(col(off, 4))}")
+        print(f"  hud        HUD pi -> gone          {fmt(col(off, 5))}  (includes the HUD's 1 s hold)")
+    neg = sum(1 for r in rows if r[4] != "" and r[4] < 0)
     if neg:
         print(f"\n{neg} ble times are negative, the clock offset is off. check rtt and drift above")
     if lost:

@@ -3,13 +3,11 @@
 These cover the Pi side of the radar path: radar packet received over BLE → alert on screen.
 
 ```
-vehicle -> radar + ESP filter -> BLE -> Pi packet -> flip() -> screen
-           ~200-300 ms (est.)    ~15-50 ms (est.)  measured here
+detecting frame -> ESP alert -> BLE -> Pi packet -> flip() -> screen
+    ~15-30 ms (est.)     ~15-50 ms (est.)  measured here
 ```
 
-The ESP and BLE parts are estimates and aren't measured here:
-- **ESP:** each radar frame takes 100 ms, and the confirm filter needs 3 frames in a row.
-- **BLE:** the BlueZ connection interval is 30-50 ms.
+The ESP and BLE parts are estimates here. The Zero W bridge test below measures them.
 
 ## pytest (no hardware, runs anywhere)
 
@@ -74,7 +72,7 @@ The scenarios are `idle`, `approach` and `linkdrop`. Each one reports:
 - render time
 - CPU, temperature, clock speed, throttling and RAM
 
-The summary ends with an estimate of the total time from a vehicle appearing to the alert on screen, and a PASS/FAIL list. The limits are in `REQUIREMENTS` at the top of `hud_perf.py` (placeholders for now). Results are saved to `perf_<time>/`.
+The summary ends with an estimate of detection -> alert drawn, and a PASS/FAIL list. The limits are in `REQUIREMENTS` at the top of `hud_perf.py` (placeholders for now). Results are saved to `perf_<time>/`.
 
 Run `--synthetic` before and after a change to compare it with the same input every time.
 
@@ -102,14 +100,15 @@ python3 esp_integration/bridge.py --log bridge_log.csv --pi <zero 2 w address>
 python pi_integration/tests/join_latency.py --bridge bridge_log.csv --pi perf_<time>
 ```
 
-It prints, for every alert change:
-- **esp:** radar frame -> ESP answer (UART both ways + ESP parsing), per frame
-- **filter:** first frame with an approaching target -> ESP alert (the ESP waits ~0.5 s on purpose)
+Latency is from detection (the radar frame the ESP alerts on) to the alert drawn:
+- **esp:** that frame arrives at the Zero W -> ESP's `THREAT_DETECTED` comes back (UART both ways + ESP parsing)
 - **ble:** ESP answer -> HUD Pi gets the packet
 - **hud:** packet -> alert drawn
-- **total:** first approaching frame -> alert on screen
+- **LATENCY:** esp + ble + hud
 
-`join_latency.py --bridge bridge_log.csv` alone gives the esp and filter steps without the HUD.
+Also printed, but not part of latency: **detect**, first frame with an approaching target -> ESP alert. That's the ESP's approach filter waiting ~0.5 s on purpose.
+
+`join_latency.py --bridge bridge_log.csv` alone gives the esp and detect steps without the HUD.
 
 How accurate it is:
 - **Clock offset:** about ±(best round trip / 2), printed at the top.

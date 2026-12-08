@@ -59,7 +59,7 @@ REQUIREMENTS = {
 }
 
 # rough numbers for the part we can't measure on the pi
-ESP_DETECT_MS = (500, 700)      # approach filter: 5+ frames (0.5 s) closing in + 1 frame. join_latency.py measures it
+ESP_MS = (15, 30)               # detecting frame -> esp alert (uart + parsing). join_latency.py measures it
 BLE_MS = (15, 50)               # BlueZ connection interval 30-50 ms
 
 # name, seconds, real radar instructions, synthetic description
@@ -377,10 +377,10 @@ class Perf:
 
         pi95 = pct(tot["on"], 95)
         if pi95 is not None:
-            lo = ESP_DETECT_MS[0] + BLE_MS[0] + pct(tot["on"], 50)
-            hi = ESP_DETECT_MS[1] + BLE_MS[1] + pi95
-            lines += [f"== estimated vehicle -> alert on screen: {lo:.0f}-{hi:.0f} ms",
-                      f"  esp detect {ESP_DETECT_MS[0]}-{ESP_DETECT_MS[1]} + ble {BLE_MS[0]}-{BLE_MS[1]} (estimates) "
+            lo = ESP_MS[0] + BLE_MS[0] + pct(tot["on"], 50)
+            hi = ESP_MS[1] + BLE_MS[1] + pi95
+            lines += [f"== estimated detection -> alert drawn: {lo:.0f}-{hi:.0f} ms",
+                      f"  esp {ESP_MS[0]}-{ESP_MS[1]} + ble {BLE_MS[0]}-{BLE_MS[1]} (estimates) "
                       f"+ pi {pct(tot['on'], 50):.0f}-{pi95:.0f} (measured), projector not included", ""]
 
         R = REQUIREMENTS
