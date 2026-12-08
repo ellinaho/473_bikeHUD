@@ -16,17 +16,13 @@ Run on the Pi from the repo root, with the service stopped:
   python pi_integration/tests/hud_perf.py --only approach,linkdrop --no-prompt
 
 Results go to perf_<time>/ (summary.txt, alerts.csv, radar.csv, system.csv).
-radar.csv and alerts.csv have pi_ms (epoch ms) so join_latency.py can line them up with the
-bridge log from bridge.py --log. This script answers the bridge's clock pings on udp 5005.
 Exit code is 1 if a requirement fails.
 """
 
 import argparse
 import csv
 import os
-import multiprocessing
 import queue
-import socket
 import random
 import struct
 import subprocess
@@ -59,7 +55,7 @@ REQUIREMENTS = {
 }
 
 # rough numbers for the part we can't measure on the pi
-ESP_MS = (15, 30)               # detecting frame -> esp alert (uart + parsing). join_latency.py measures it
+ESP_MS = (15, 30)               # detecting frame -> esp alert (uart + parsing). esp_integration/radar_latency.py measures it
 BLE_MS = (15, 50)               # BlueZ connection interval 30-50 ms
 
 # name, seconds, real radar instructions, synthetic description
@@ -419,19 +415,6 @@ class Perf:
         return failed
 
 
-def clock_server():
-    """Answers bridge.py's clock pings with this pi's time, so the two logs can be lined up."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.bind(("0.0.0.0", 5005))
-    except OSError as e:
-        print(f"[PERF] clock server off: {e}", flush=True)
-        return
-    while True:
-        _, addr = sock.recvfrom(16)
-        sock.sendto(struct.pack("<d", time.time()), addr)
-
-
 def drive(perf, scenarios, prompt):
     try:
         if not perf.first_flip.wait(30):
@@ -484,9 +467,6 @@ def run():
     perf.install(mp)
     sys.argv = ["main.py"] + (["--window"] if args.window else [])
 
-    # own process so it answers right away instead of waiting on the hud for the GIL
-    clock = multiprocessing.Process(target=clock_server, daemon=True)
-    clock.start()
     threading.Thread(target=perf.sample_system, daemon=True).start()
     threading.Thread(target=drive, args=(perf, scenarios, not args.no_prompt), daemon=True).start()
     failed = 0
@@ -496,7 +476,6 @@ def run():
         perf.stop.set()
         for obj, name, val in reversed(patched):
             setattr(obj, name, val)
-        clock.terminate()
         failed = perf.report(args.out, scenarios)
     sys.exit(1 if failed else 0)
 

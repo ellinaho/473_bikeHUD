@@ -76,41 +76,28 @@ The summary ends with an estimate of detection -> alert drawn, and a PASS/FAIL l
 
 Run `--synthetic` before and after a change to compare it with the same input every time.
 
-## Radar to HUD latency with the Pi Zero W bridge
+## Radar latency on the Pi Zero W bridge (esp_integration/radar_latency.py)
 
-The Pi Zero W runs `bridge.py`: radar over USB, ESP over UART (Pi GPIO14 TX -> ESP IO26, GPIO15 RX <- ESP IO25, `/dev/serial0` at 921600).
-- `bridge.py --log` saves when each radar frame arrives (with how many points are approaching) and when the ESP's `THREAT_DETECTED` / `CLEAR` answer comes back, in the Zero W's time in ms.
-- `hud_perf.py` on the Zero 2 W saves when each BLE packet arrives and when the alert is drawn, in its own time in ms.
-- `bridge.py --pi` measures the offset between the two clocks every 10 s, with UDP pings to `hud_perf.py` (via `clock_ping.py`).
-- `join_latency.py` lines the logs up.
+The Pi Zero W runs `bridge.py`: radar over USB, ESP over UART (Pi GPIO14 TX -> ESP IO26, GPIO15 RX <- ESP IO25, `/dev/serial0` at 921600). The HUD isn't needed for this.
 
-Both Pis need to be on the same network (Tailscale works, check `tailscale ping` says direct).
+`bridge.py --log` saves, in ms:
+- when each radar frame arrives, with how many points are approaching
+- when the ESP's `THREAT_DETECTED` / `CLEAR` answer comes back
 
 ```bash
-# zero 2 w (HUD)
-systemctl --user stop bikehud
-python pi_integration/tests/hud_perf.py --only approach
-
-# zero w (bridge), stop the service so the ports are free
+# on the zero w. stop the service so the ports are free
 systemctl --user stop radar_bridge
-python3 esp_integration/bridge.py --log bridge_log.csv --pi <zero 2 w address>
-# walk toward the radar a few times, Ctrl+C when hud_perf finishes
-
-# copy bridge_log.csv to the zero 2 w, then there:
-python pi_integration/tests/join_latency.py --bridge bridge_log.csv --pi perf_<time>
+python3 esp_integration/bridge.py --log bridge_log.csv
+# walk toward the radar ~10 times, out of view in between, then Ctrl+C
+python3 esp_integration/radar_latency.py bridge_log.csv
+systemctl --user start radar_bridge
 ```
 
-Latency is from detection (the radar frame the ESP alerts on) to the alert drawn:
-- **esp:** that frame arrives at the Zero W -> ESP's `THREAT_DETECTED` comes back (UART both ways + ESP parsing)
-- **ble:** ESP answer -> HUD Pi gets the packet
-- **hud:** packet -> alert drawn
-- **LATENCY:** esp + ble + hud
-
-Also printed, but not part of latency: **detect**, first frame with an approaching target -> ESP alert. That's the ESP's approach filter waiting ~0.5 s on purpose.
-
-`join_latency.py --bridge bridge_log.csv` alone gives the esp and detect steps without the HUD.
+It prints:
+- **esp:** detecting frame arrives -> ESP's `THREAT_DETECTED` comes back (UART both ways + ESP parsing). Measured.
+- **detect:** first approaching frame -> ESP alert. The approach filter waits ~0.5 s on purpose, so it's reported but isn't latency.
+- **detection -> alert drawn:** esp (measured) + BLE (15-50 ms estimate) + HUD (73-89 ms, from `hud_perf.py`, set in `HUD_MS`).
 
 How accurate it is:
-- **Clock offset:** about ±(best round trip / 2), printed at the top.
-- **ESP answer:** the Zero W reads it after UART, so ble reads slightly low and esp slightly high.
+- **ESP answer:** the Zero W reads it after it crosses the UART, so esp reads a little high.
 - **Not included:** the radar's own time to see the target (up to one 100 ms frame + processing).

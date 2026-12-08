@@ -3,7 +3,6 @@ import csv
 import os
 import serial
 import struct
-import subprocess
 import threading
 import time
 import sys
@@ -41,20 +40,16 @@ running = True
 
 # latency logging (optional)
 #   --log FILE  save when each radar frame arrives here and when the ESP's answer
-#               (THREAT_DETECTED / CLEAR) comes back, in ms on this machine's clock
-#   --pi HOST   also log the offset to the HUD pi's clock every 10 s (runs clock_ping.py,
-#               hud_perf.py on the HUD pi answers on udp 5005)
+#               (THREAT_DETECTED / CLEAR) comes back, in ms. radar_latency.py reads it
 ap = argparse.ArgumentParser()
-ap.add_argument("--log", help="csv file for radar frames, ESP decisions and clock offsets")
-ap.add_argument("--pi", help="HUD pi address, for the clock offset")
+ap.add_argument("--log", help="csv file for radar frames and ESP decisions")
 args = ap.parse_args()
 
 log_lock = threading.Lock()
 log_file = open(args.log, "w", newline="") if args.log else None
 log_csv = csv.writer(log_file) if log_file else None
 if log_csv:
-    log_csv.writerow(["bridge_ms", "event", "dist_m", "frame", "moving", "approaching",
-                      "pi_offset_ms", "rtt_ms"])
+    log_csv.writerow(["bridge_ms", "event", "dist_m", "frame", "moving", "approaching"])
 
 
 def log_row(*row):
@@ -62,21 +57,6 @@ def log_row(*row):
         with log_lock:
             log_csv.writerow(row)
             log_file.flush()
-
-
-def read_pi_offsets():
-    """Runs clock_ping.py in its own process and logs each offset it prints."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clock_ping.py")
-    proc = subprocess.Popen([sys.executable, script, args.pi], stdout=subprocess.PIPE, text=True)
-    for line in proc.stdout:
-        parts = line.split()
-        if parts[0] == "none":
-            print("[CLOCK]", line.strip()[5:])
-        else:
-            log_row(parts[0], "OFFSET", "", "", "", "", parts[1], parts[2])
-        if not running:
-            break
-    proc.terminate()
 
 
 # same zone and speed limits as radar.cpp, so "approaching" here means the ESP sees it too
@@ -109,7 +89,7 @@ def log_frame(frame, t):
                         closest = d if closest is None else min(closest, d)
         off += length
     log_row(f"{t * 1000:.1f}", "FRAME", f"{closest:.2f}" if closest is not None else "",
-            number, moving, approaching, "", "")
+            number, moving, approaching)
 
 
 class FrameFinder:
@@ -255,7 +235,7 @@ def forward_esp_commands():
                 # the esp prints this right after each frame, when it queues the ble packet
                 if log_csv and command in ("THREAT_DETECTED", "CLEAR"):
                     dist = line.rsplit(" ", 1)[-1] if command == "THREAT_DETECTED" else ""
-                    log_row(f"{t_line * 1000:.1f}", command, dist, "", "", "", "", "")
+                    log_row(f"{t_line * 1000:.1f}", command, dist, "", "", "")
 
                 if command in CLI_COMMANDS:
                     print(f"\n[ESP32 -> RADAR CLI] {line}")
@@ -325,8 +305,6 @@ threads = [
     threading.Thread(target=read_radar_cli, daemon=True),
     threading.Thread(target=forward_radar_data, daemon=True),
 ]
-if args.pi:
-    threads.append(threading.Thread(target=read_pi_offsets, daemon=True))
 
 for thread in threads:
     thread.start()
