@@ -10,12 +10,11 @@ from copy import copy
 from gps import PA1616D_GPS, CLOCK_SET_THRESHOLD_S, set_system_clock
 from encoder import HUDEncoder, HUDMode, HUDAction
 from ble_watchdog import ble_worker
-from display import SixVisionDisplay, update_display_data
+from display import SixVisionDisplay, update_display_data, is_threat_showing
 from events import post
 import web_view
 
 WORKER_RESTART_S = 2.0     # pause before restarting a worker thread that crashed or gave up
-NO_NAV_MODE = HUDMode.MODE2   # knob mode where the phone/nav link is switched off
 CLOCK_RETRY_S = 60.0       # if setting the system clock fails, wait this long before trying again
 
 # --- Global State Struct ---
@@ -24,12 +23,13 @@ class HUDState:
         self.radar = {"tier": 0, "dist": 0.0, "speed": 0.0, "angle": 0.0}
         self.gps = None
         self.nav = None
-        self.mode = HUDMode.MODE0
+        self.mode = HUDMode.MODE0  # knob: which info is shown (0 time, 1 distance, 2 speed)
+        self.big = True            # short click: main content big in the centre vs small at the bottom
         self.ble = None          # link status from ble_watchdog
         self.gps_time = 0.0      # monotonic time of last GPS / radar / nav update
         self.radar_time = 0.0    # (display treats data older than its *_STALE_S as gone)
         self.nav_time = 0.0
-        self.debug = True        # start on the debug screen; short click toggles it
+        self.debug = True        # start on the debug screen; long press toggles it
 
 # --- Worker Threads ---
 
@@ -85,8 +85,9 @@ def gps_worker(q):
             uart.close()
 
 
-def encoder_worker(q, state):
-    """Listens to kernel input events."""
+def encoder_worker(q):
+    """Listens to kernel input events. Only reports what the knob did; the main loop owns the
+    mode (so it can ignore turns, e.g. while the debug screen is open)."""
     enc = HUDEncoder()
     try:
         enc.encoder_init()
@@ -96,16 +97,11 @@ def encoder_worker(q, state):
         time.sleep(5.0)
         return   # supervised() starts it again
 
-    # pick up from the current mode, so a restarted worker doesn't jump back to mode 0
-    curr_mode = state.mode
-
     while True:
         action = enc.get_encoder_action()
         if action != HUDAction.NONE:
-            new_mode = enc.update_HUD_mode(curr_mode, action)
-            curr_mode = new_mode
             # Priority 4: UI Updates
-            post(q, 4, "encoder", {"mode": new_mode, "action": action, "cmd": enc.handle_clicks(action)})
+            post(q, 4, "encoder", {"action": action, "cmd": enc.handle_clicks(action)})
         time.sleep(0.01)
 
 
@@ -116,10 +112,6 @@ def start_worker(name, target, *args):
 def main():
     event_queue = queue.PriorityQueue()
     state = HUDState()
-
-    # set = phone/nav link wanted; cleared in NO_NAV_MODE so the watchdog drops the phone side
-    nav_enabled = threading.Event()
-    nav_enabled.set()
 
     # Initialize graphics engine using the new display implementation
     # --window: 640x360 window instead of fullscreen (e.g. X11-forwarded over ssh -Y)
@@ -137,9 +129,10 @@ def main():
 
     # Start all hardware peripherals as background daemon threads (restarted if they crash)
     start_worker("GPS", gps_worker, event_queue)
-    start_worker("ENCODER", encoder_worker, event_queue, state)
+    start_worker("ENCODER", encoder_worker, event_queue)
     # Both BLE links (ESP radar + phone nav) with auto-reconnect
-    start_worker("BLE", ble_worker, event_queue, nav_enabled)
+    # (no nav_enabled event: the phone link stays on in every mode)
+    start_worker("BLE", ble_worker, event_queue)
 
     print("BikeHUD Engine running. Waiting for sensor data...")
 
@@ -166,25 +159,21 @@ def main():
                     elif source == "ble":
                         state.ble = data
                     elif source == "encoder":
-                        state.mode = data["mode"]
+                        # knob turns change the mode, even on the threat page (it changes which
+                        # info sits at the bottom there), but not while the debug screen is open
+                        if not state.debug:
+                            state.mode = HUDEncoder.update_HUD_mode(state.mode, data["action"])
                         cmd = data["cmd"]
 
-                        # mode 2 = no-nav mode: tell the BLE watchdog to drop / re-enable the phone link
-                        if state.mode == NO_NAV_MODE:
-                            if nav_enabled.is_set():
-                                print("[UI] No-nav mode: phone link off", flush=True)
-                            nav_enabled.clear()
-                        else:
-                            if not nav_enabled.is_set():
-                                print("[UI] Nav mode: phone link on", flush=True)
-                            nav_enabled.set()
-
                         # --- Process the physical clicks ---
-                        if cmd == "toggle_display":
-                            display.handle_command(cmd)
-                        elif cmd == "click_only":
+                        if cmd == "toggle_debug":
                             state.debug = not state.debug
                             print(f"[UI] Debug screen {'ON' if state.debug else 'OFF'}")
+                        elif cmd == "toggle_size":
+                            # ignored on the debug screen (nothing to resize) and on the threat page
+                            if not state.debug and not is_threat_showing():
+                                state.big = not state.big
+                                print(f"[UI] {'Big' if state.big else 'Small'} view")
 
                 except queue.Empty:
                     break
