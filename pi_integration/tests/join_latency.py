@@ -86,6 +86,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bridge", required=True, help="csv from bridge.py --log")
     ap.add_argument("--pi", help="perf_<time> folder from hud_perf.py")
+    ap.add_argument("--out", help="folder for the joined csvs (default: the --pi folder)")
     args = ap.parse_args()
 
     frames, esp, offsets = [], [], []
@@ -178,7 +179,8 @@ def main():
                         total = round(scr - to_pi(frame_t), 1)
         rows.append((round(t, 1), "on" if state else "off", detect, esp_step, ble, hud, total))
 
-    out_dir = args.pi or os.path.dirname(os.path.abspath(args.bridge))
+    out_dir = args.out or args.pi or os.path.dirname(os.path.abspath(args.bridge))
+    os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "legs.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["bridge_ms", "change", "detect_ms", "esp_ms", "ble_ms", "hud_ms", "latency_ms"])
@@ -248,7 +250,7 @@ def main():
     if len(on) < 30:
         print(f"\nonly {len(on)} alerts. for a solid p95 get 30+ (walk toward the radar more times)")
     print("\nnot included: the radar's own time to see the target (up to one 100 ms frame + processing).")
-    print(f"saved legs.csv, ble.csv, radar_percentiles.csv in {out_dir}")
+    print(f"saved legs.csv, {'ble.csv, ' if ble_every else ''}radar_percentiles.csv in {out_dir}")
 
 
 if __name__ == "__main__":
