@@ -1,6 +1,7 @@
 #include "radar.h"
 #include <string.h>
 #include <math.h>
+#include <algorithm>
 
 // ==============================================================================
 // 473_bikeHUD HARDWARE TOGGLES
@@ -37,7 +38,7 @@ static const char* RADAR_CONFIG_COMMANDS[] = {
     "adcCfg 2 1", "adcbufCfg -1 0 1 1 1",
     "profileCfg 0 60 359 7 57.14 0 0 70 1 256 5209 0 0 158",
     "chirpCfg 0 0 0 0 0 0 0 1", "chirpCfg 1 1 0 0 0 0 0 2", "chirpCfg 2 2 0 0 0 0 0 4",
-    "frameCfg 0 2 32 0 100 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
+    "frameCfg 0 2 32 0 200 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
     "cfarCfg -1 0 2 8 4 3 0 10 1", "cfarCfg -1 1 0 4 2 3 1 10 1",
     "multiObjBeamForming -1 1 0.5", "clutterRemoval -1 0",
     "calibDcRangeSig -1 0 -5 8 256", "extendedMaxVelocity -1 0",
@@ -65,14 +66,23 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define MIN_APPROACH_VEL_MS -0.3f   // cluster average velocity below this = approaching
 
 // --- approach filter: only alert on a person/target that keeps closing in ("simulated car") ---
-// The radar runs at 10 Hz (frameCfg ... 100 ms), so 1 frame = 100 ms.
+// The radar runs at 5 Hz (frameCfg ... 200 ms), so 1 frame = 200 ms. (Was 10 Hz; halving the
+// frame rate halves the chirps and processing per second, so the radar board runs cooler.)
 // A single radar point is unreliable for direction: when someone walks AWAY, their swinging
 // arms/legs still produce some points moving toward the radar, and the closest point hops
 // between body parts. So each frame we group all the moving points around the target into
 // one cluster and use the cluster's AVERAGE distance and AVERAGE velocity instead.
-// [TUNE] MOVING_VEL_MS:   points slower than this (either direction) are treated as static and ignored.
+// Radar on the move (carried by a runner / on the bike): everything static now shows a Doppler
+// velocity too, because the radar itself is moving away from it. Each frame we estimate that
+// "background" speed from the point cloud (most points are ground/walls/trees) and only treat
+// points as moving if they move DIFFERENTLY from the background. Standing still, the
+// background speed is ~0, so this behaves exactly like the stationary workbench setup.
+// Threat decisions still use each point's RELATIVE velocity (what the radar measures), so a
+// chaser only counts if they are closing in on the radar, not just running too.
+// [TUNE] MOVING_VEL_MS:   points within this of the background's speed are static and ignored.
+// [TUNE] MIN_BG_POINTS:   fewer usable points than this -> assume the radar is standing still.
 // [TUNE] CLUSTER_GATE_M:  moving points within this distance of the target belong to it (one person).
-// [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (5 = 0.5 s).
+// [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (3 = 0.6 s).
 // [TUNE] MIN_APPROACH_HITS: of those frames, how many must have the cluster moving toward the radar.
 // [TUNE] MIN_CLOSED_M:    smoothed distance must have dropped at least this much since tracking began.
 // [TUNE] MIN_AVG_SPEED_MS: average closing speed over the track.
@@ -82,19 +92,20 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // [TUNE] CLEAR_FRAMES:    once alerting, keep the alert through this many missing frames.
 // [TUNE] SMOOTH_ALPHA:    EMA weight for new distance samples (lower = smoother, laggier).
 #define MOVING_VEL_MS     0.3f
+#define MIN_BG_POINTS     5
 #define CLUSTER_GATE_M    0.8f
-#define APPROACH_FRAMES   5
-#define MIN_APPROACH_HITS 4
+#define APPROACH_FRAMES   3
+#define MIN_APPROACH_HITS 3
 #define MIN_CLOSED_M      0.5f
 #define MIN_AVG_SPEED_MS  0.3f
 #define AWAY_VEL_MS       0.1f
 #define AWAY_FRAMES       2
 #define MAX_BACKOFF_M     0.3f
-#define GAP_FRAMES        5
-#define CLEAR_FRAMES      5
+#define GAP_FRAMES        3
+#define CLEAR_FRAMES      3
 #define SMOOTH_ALPHA      0.5f
-#define FRAME_PERIOD_S    0.1f
-#define MAX_POINTS        128
+#define FRAME_PERIOD_S    0.2f   // must match the frame period in frameCfg above
+#define MAX_POINTS        256
 
 static const uint8_t MAGIC_WORD[8] = {0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07};
 
@@ -313,8 +324,10 @@ void processRadarPacket(const uint8_t* data, size_t length) {
     if (header.totalPacketLen != length || header.numTLVs > 64) return;
 
     size_t offset = HEADER_SIZE;
-    // Collect every moving point in the detection zone (static clutter has ~0 velocity).
+    // Collect every point in the detection zone (static ones too: they tell us how fast
+    // the radar itself is moving).
     static float px[MAX_POINTS], py[MAX_POINTS], pd[MAX_POINTS], pv[MAX_POINTS];
+    static float bgRatio[MAX_POINTS];
     uint32_t n = 0;
 
     for (uint32_t t = 0; t < header.numTLVs; t++) {
@@ -334,8 +347,7 @@ void processRadarPacket(const uint8_t* data, size_t length) {
                 memcpy(&obj, data + offset + i * sizeof(DetectedObject), sizeof(DetectedObject));
 
                 if (obj.y >= MIN_REAR_DIST_M && obj.y <= MAX_REAR_DIST_M &&
-                    fabsf(obj.x) <= MAX_LANE_OFFSET_M && fabsf(obj.velocity) >= MOVING_VEL_MS &&
-                    n < MAX_POINTS) {
+                    fabsf(obj.x) <= MAX_LANE_OFFSET_M && n < MAX_POINTS) {
                     px[n] = obj.x;
                     py[n] = obj.y;
                     pd[n] = sqrtf(obj.x * obj.x + obj.y * obj.y);
@@ -346,6 +358,32 @@ void processRadarPacket(const uint8_t* data, size_t length) {
         }
         offset += tlv.length;
     }
+
+    // Background speed: a static point at angle theta reads v = vBg * cos(theta), so the median
+    // of v / cos(theta) over the points is the radar's own speed away from the scene.
+    // Clamped to >= 0: the radar faces backwards, so the scene can only recede; this also
+    // stops a big approaching target from being mistaken for the background.
+    uint32_t nb = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        float cosT = (pd[k] > 0.01f) ? py[k] / pd[k] : 0.0f;
+        if (cosT >= 0.5f) bgRatio[nb++] = pv[k] / cosT;   // within +-60 deg of straight back
+    }
+    float vBg = 0.0f;
+    if (nb >= MIN_BG_POINTS) {
+        std::nth_element(bgRatio, bgRatio + nb / 2, bgRatio + nb);
+        vBg = std::max(0.0f, bgRatio[nb / 2]);
+    }
+
+    // Keep only points that move differently from the background (= actually moving).
+    uint32_t moving = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        float cosT = (pd[k] > 0.01f) ? py[k] / pd[k] : 0.0f;
+        if (fabsf(pv[k] - vBg * cosT) >= MOVING_VEL_MS) {
+            px[moving] = px[k]; py[moving] = py[k]; pd[moving] = pd[k]; pv[moving] = pv[k];
+            moving++;
+        }
+    }
+    n = moving;
 
     // Pick the cluster centre: where we were tracking, or else the closest approaching point.
     Cluster c = {false, 0.0f, 0.0f, 0.0f};
