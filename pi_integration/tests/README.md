@@ -1,13 +1,15 @@
-# Radar latency tests
+# Latency tests
 
-These cover the Pi side of the radar path: radar packet received over BLE → alert on screen.
+Radar is the priority, GPS and nav are measured too.
 
 ```
-detecting frame -> ESP alert -> BLE -> Pi packet -> flip() -> screen
-    ~15-30 ms (est.)     ~15-50 ms (est.)  measured here
+radar:  detecting frame -> ESP alert -> BLE -> HUD Pi -> alert drawn
+gps:    GPS fix -> reading on the HUD Pi -> on screen
+nav:    phone packet arrives on the HUD Pi -> on screen
 ```
 
-The ESP and BLE parts are estimates here. The Zero W bridge test below measures them.
+- **pytest:** HUD Pi only, no hardware.
+- **Full system test:** everything hooked up and running. Measures all of the above.
 
 ## pytest (no hardware, runs anywhere)
 
@@ -52,52 +54,67 @@ These env variables change the settings:
 - `BIKEHUD_CPU_STRESS=1`: replaces the worker load with two threads running Python nonstop (worst case)
 - `BIKEHUD_LATENCY_CSV`: a file to write every sample to
 
-## hud_perf.py (on the Pi, full product running)
+## Full system test (everything hooked up)
 
-This runs the whole HUD (GPS, BLE, knob, display) and measures radar latency while you go through the scenarios.
+Everything runs for real:
+- radar -> Zero W bridge -> ESP -> BLE -> HUD Pi
+- GPS on the HUD Pi
+- phone navigating a route
+- knob and display
+
+`hud_perf.py` is the HUD for the test: it runs the normal HUD code with timing added, so stop the `bikehud` service first.
+
+| Script | Runs on | What it logs |
+|---|---|---|
+| `esp_integration/bridge.py --log --pi` | Zero W | each radar frame and each ESP answer, plus the clock offset to the Zero 2 W every 10 s (via `clock_ping.py`) |
+| `pi_integration/tests/hud_perf.py` | Zero 2 W | radar packets, alerts drawn, GPS and nav to screen, render time, CPU, temp. Answers the clock pings |
+| `pi_integration/tests/join_latency.py` | either | lines the two logs up into the radar chain, with percentiles |
+
+Both Pis need to be on the same network (Tailscale works, check `tailscale ping` says direct). The Zero 2 W clock should be on NTP (`timedatectl`) for the GPS fix time to mean anything.
 
 ```bash
+# 1. zero 2 w (HUD), start first
 systemctl --user stop bikehud
-python pi_integration/tests/hud_perf.py                # real radar, guided scenarios
-python pi_integration/tests/hud_perf.py --synthetic    # scripted radar, ESP link off
-python pi_integration/tests/hud_perf.py --soak 90      # 90 min ride on the battery
-systemctl --user start bikehud
-```
+python pi_integration/tests/hud_perf.py --only ride
 
-The scenarios are `idle`, `approach` and `linkdrop`. Each one reports:
-- alert on/off latency
-- time to clear after the link drops
-- dropped and false alerts, and flicker
-- radar packet rate and gaps
-- render time
-- CPU, temperature, clock speed, throttling and RAM
-
-The summary ends with an estimate of detection -> alert drawn, and a PASS/FAIL list. The limits are in `REQUIREMENTS` at the top of `hud_perf.py` (placeholders for now). Results are saved to `perf_<time>/`.
-
-Run `--synthetic` before and after a change to compare it with the same input every time.
-
-## Radar latency on the Pi Zero W bridge (esp_integration/radar_latency.py)
-
-The Pi Zero W runs `bridge.py`: radar over USB, ESP over UART (Pi GPIO14 TX -> ESP IO26, GPIO15 RX <- ESP IO25, `/dev/serial0` at 921600). The HUD isn't needed for this.
-
-`bridge.py --log` saves, in ms:
-- when each radar frame arrives, with how many points are approaching
-- when the ESP's `THREAT_DETECTED` / `CLEAR` answer comes back
-
-```bash
-# on the zero w. stop the service so the ports are free
+# 2. zero w (bridge)
 systemctl --user stop radar_bridge
-python3 esp_integration/bridge.py --log bridge_log.csv
-# walk toward the radar ~10 times, out of view in between, then Ctrl+C
-python3 esp_integration/radar_latency.py bridge_log.csv
-systemctl --user start radar_bridge
+python3 esp_integration/bridge.py --log bridge_log.csv --pi <zero 2 w address>
+
+# 3. press Enter in hud_perf. for 5 min: phone navigating, walk toward the radar
+#    from ~5 m and back out of view, every ~10 s (30+ times). Ctrl+C the bridge when hud_perf ends
+
+# 4. copy bridge_log.csv to the zero 2 w, then there:
+python pi_integration/tests/join_latency.py --bridge bridge_log.csv --pi perf_<time>
+
+# 5. put things back
+systemctl --user start bikehud        # zero 2 w
+systemctl --user start radar_bridge   # zero w
 ```
 
-It prints:
-- **esp:** detecting frame arrives -> ESP's `THREAT_DETECTED` comes back (UART both ways + ESP parsing). Measured.
-- **detect:** first approaching frame -> ESP alert. The approach filter waits ~0.5 s on purpose, so it's reported but isn't latency.
-- **detection -> alert drawn:** esp (measured) + BLE (15-50 ms estimate) + HUD (73-89 ms, from `hud_perf.py`, set in `HUD_MS`).
+Other scenarios: `idle` (nothing in front of the radar, checks false alerts) and `linkdrop` (turn the ESP off mid-alert). Run all three with no `--only`. `--synthetic` fakes the radar on the HUD Pi only.
+
+### What you get
+
+Radar latency is from detection (the radar frame the ESP alerts on) to the alert drawn:
+- **esp:** that frame arrives at the Zero W -> ESP's `THREAT_DETECTED` comes back (UART both ways + ESP parsing)
+- **ble:** ESP answer -> HUD Pi gets the packet. Also measured for every packet, not just alerts
+- **hud:** packet -> alert drawn
+- **LATENCY:** esp + ble + hud
+
+Also printed, but not part of latency: **detect**, first frame with an approaching target -> ESP alert. That's the ESP's approach filter waiting ~0.5 s on purpose.
+
+GPS and nav (in `hud_perf.py`'s summary):
+- **gps reading -> on screen**, and **gps fix -> reading** (GPS module + UART, needs NTP)
+- **nav packet -> on screen**, including the BLE watchdog's wait for its 1 s poll
+
+Files for charts, all in `perf_<time>/`:
+- `percentiles.csv` (HUD Pi) and `radar_percentiles.csv` (radar chain): p50 / p90 / p95 / p99 / max per step
+- every sample: `legs.csv` (per alert), `ble.csv` (per packet), `alerts.csv`, `radar.csv`, `gps.csv`, `nav.csv`, `system.csv`
+
+Aim for 30+ alerts. With fewer, p95 is basically the slowest one.
 
 How accurate it is:
-- **ESP answer:** the Zero W reads it after it crosses the UART, so esp reads a little high.
-- **Not included:** the radar's own time to see the target (up to one 100 ms frame + processing).
+- **Clock offset:** about ±(best round trip / 2), printed at the top.
+- **ESP answer:** the Zero W reads it after UART, so ble reads slightly low and esp slightly high.
+- **Not included:** the radar's own time to see the target (up to one 100 ms frame + processing), and the projector.

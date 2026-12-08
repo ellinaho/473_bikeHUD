@@ -1,11 +1,12 @@
 """
-Radar latency test on the Pi, running the full HUD (GPS, BLE, knob, display all live).
+Full system latency test on the HUD pi. Runs the real HUD (radar, GPS, phone nav, knob,
+display all live) with timing added, so run it with everything hooked up.
 
 Measures, per scenario:
-  - alert on / off latency: radar packet received -> first frame showing it
-  - alert clear time when the radar link drops
-  - dropped alerts (threat received but never shown), false alerts, flicker
-  - radar packet rate, gaps, batched packets
+  - radar: packet received -> alert on / off on screen, clear time when the link drops,
+    dropped / false alerts, flicker, packet rate and gaps
+  - gps: reading -> on screen, and gps fix time -> reading (needs the pi clock on NTP)
+  - nav: phone packet received -> on screen (includes the BLE watchdog's 1 s poll)
   - render time, CPU, temperature, clock speed, throttling, RAM
 
 Run on the Pi from the repo root, with the service stopped:
@@ -13,16 +14,21 @@ Run on the Pi from the repo root, with the service stopped:
   python pi_integration/tests/hud_perf.py                # real radar, guided scenarios
   python pi_integration/tests/hud_perf.py --synthetic    # scripted radar, ESP link off
   python pi_integration/tests/hud_perf.py --soak 90      # 90 min ride
-  python pi_integration/tests/hud_perf.py --only approach,linkdrop --no-prompt
+  python pi_integration/tests/hud_perf.py --only ride,linkdrop --no-prompt
 
-Results go to perf_<time>/ (summary.txt, alerts.csv, radar.csv, system.csv).
+Results go to perf_<time>/: summary.txt, percentiles.csv (for charts), and every sample in
+alerts.csv, radar.csv, gps.csv, nav.csv, system.csv.
+radar.csv and alerts.csv have pi_ms (epoch ms) so join_latency.py can line them up with the
+bridge log from bridge.py --log. This script answers the bridge's clock pings on udp 5005.
 Exit code is 1 if a requirement fails.
 """
 
 import argparse
 import csv
 import os
+import multiprocessing
 import queue
+import socket
 import random
 import struct
 import subprocess
@@ -55,14 +61,14 @@ REQUIREMENTS = {
 }
 
 # rough numbers for the part we can't measure on the pi
-ESP_MS = (15, 30)               # detecting frame -> esp alert (uart + parsing). esp_integration/radar_latency.py measures it
+ESP_MS = (15, 30)               # detecting frame -> esp alert (uart + parsing). join_latency.py measures it
 BLE_MS = (15, 50)               # BlueZ connection interval 30-50 ms
 
 # name, seconds, real radar instructions, synthetic description
 SCENARIOS = [
     ("idle", 30, "Nothing in front of the radar.", "clear packets only"),
-    ("approach", 90, "Walk toward the radar from ~15 m, then leave its view. Repeat every ~10 s. "
-     "Have a route running on the phone.",
+    ("ride", 300, "Phone navigating a route, GPS with a view of the sky. Walk toward the radar from "
+     "~5 m, then leave its view. Repeat every ~10 s (30+ times).",
      "threat 2 s, clear 3 s, repeating"),
     ("linkdrop", 40, "At ~5 s turn the ESP off, ~10 s later turn it back on.", "threat 5 s, nothing 10 s, then clear"),
 ]
@@ -80,6 +86,14 @@ def pct(vals, p):
         return None
     s = sorted(vals)
     return s[min(len(s) - 1, int(round(p / 100 * (len(s) - 1))))]
+
+
+PERCENTILES = (50, 90, 95, 99)
+
+
+def wall_ms(t_mono):
+    """time.monotonic() value -> epoch ms."""
+    return round((time.time() - (time.monotonic() - t_mono)) * 1000, 1)
 
 
 def fmt(vals, unit="ms"):
@@ -107,6 +121,10 @@ class Perf:
         self.flip_ms = None
         self.flips = []            # (t, alert visible, scenario), only when it changes
         self.alerts = []           # (scenario, kind, latency_ms, pi_ms of the frame)
+        self.gps = []              # (scenario, pi_ms, to_screen_ms, drawn, fix_age_ms, speed_kph)
+        self.nav = []              # (scenario, pi_ms, poll_wait_ms, to_screen_ms, drawn, turn, dist_m)
+        self.last_nav = 0.0        # last_update of the newest nav packet seen
+        self.ntp = None
         self.alert_lengths = {}
         self.render_ms = {}
         self.system = []
@@ -172,6 +190,7 @@ class Perf:
             self.render_ms.setdefault(sc, []).append((flip_t - t0) * 1000)
 
         first_on = None
+        fresh = []
         for src, t_post, data in self.batch:
             if src == "radar":
                 threat = data.get("tier", 0) > 0
@@ -181,7 +200,27 @@ class Perf:
                     first_on = first_on or t_post
             elif src == "ble":
                 self.ble = data
+            elif src == "gps":
+                fresh.append(("gps", t_post, data))
+            elif src == "nav" and data.valid and data.last_update > self.last_nav:
+                self.last_nav = data.last_update
+                fresh.append(("nav", t_post, data))
         self.batch = []
+
+        # gps / nav in this pass are on screen once it ends: at the flip if it redrew,
+        # otherwise right away (nothing on screen had to change)
+        done = flip_t if flip_t is not None else time.monotonic()
+        drawn = int(flip_t is not None)
+        for src, t_post, data in fresh:
+            if src == "gps":
+                age = ""
+                if data.valid and data.utc_epoch is not None:
+                    age = round(wall_ms(t_post) - data.utc_epoch * 1000, 1)
+                self.gps.append((sc, wall_ms(t_post), round((done - t_post) * 1000, 2), drawn, age,
+                                 round(data.speed, 1)))
+            else:
+                self.nav.append((sc, wall_ms(data.last_update), round((t_post - data.last_update) * 1000, 2),
+                                 round((done - data.last_update) * 1000, 2), drawn, data.turn, data.dist))
 
         if flip_t is None:
             return
@@ -293,7 +332,7 @@ class Perf:
 
     @staticmethod
     def pattern(name, t):
-        if name in ("approach", "full_load", "soak"):
+        if name in ("ride", "soak"):
             c = t % 5.0
             return (True, 15.0 - 6.0 * c) if c < 2.0 else (False, 0.0)
         if name == "multi":
@@ -313,6 +352,8 @@ class Perf:
                 w.writerows(rows)
         write("alerts.csv", ["scenario", "kind", "latency_ms", "pi_ms"], self.alerts)
         write("radar.csv", ["pi_ms", "threat", "scenario"], self.radar_rx)
+        write("gps.csv", ["scenario", "pi_ms", "to_screen_ms", "drawn", "fix_age_ms", "speed_kph"], self.gps)
+        write("nav.csv", ["scenario", "pi_ms", "poll_wait_ms", "to_screen_ms", "drawn", "turn", "dist_m"], self.nav)
         if self.system:
             write("system.csv", list(self.system[0]), [list(r.values()) for r in self.system])
 
@@ -371,6 +412,46 @@ class Perf:
                 tot["gaps"] += sum(g > GAP_MS for g in gaps)
                 tot["minutes"] += dur / 60
 
+        # gps / nav over every scenario
+        gps_ms = [g[2] for g in self.gps]
+        gps_age = [g[4] for g in self.gps if g[4] != ""]
+        nav_ms = [n[3] for n in self.nav]
+        nav_wait = [n[2] for n in self.nav]
+        lines += ["== gps",
+                  f"  reading -> on screen         {fmt(gps_ms)}",
+                  f"  fix time -> reading          {fmt(gps_age)}"
+                  + ("" if self.ntp else "   (pi clock not on NTP, don't trust this)"),
+                  f"  readings {len(self.gps)}, with a fix {sum(1 for g in self.gps if g[4] != '')}",
+                  "",
+                  "== nav",
+                  f"  phone packet -> on screen    {fmt(nav_ms)}",
+                  f"    of which waiting for poll  {fmt(nav_wait)}",
+                  f"  packets {len(self.nav)}",
+                  ""]
+
+        # percentiles of everything, for charts
+        renders = [v for vals in self.render_ms.values() for v in vals]
+        metrics = [("radar alert on (packet -> drawn)", tot["on"]),
+                   ("radar alert off (hold end -> gone)", tot["off"]),
+                   ("radar link lost -> alert gone", tot["clear"]),
+                   ("gps reading -> on screen", gps_ms),
+                   ("gps fix -> reading", gps_age),
+                   ("nav packet -> on screen", nav_ms),
+                   ("nav poll wait", nav_wait),
+                   ("render one frame", renders)]
+        rows = []
+        for label, vals in metrics:
+            if vals:
+                rows.append([label, len(vals)] + [round(pct(vals, p), 1) for p in PERCENTILES]
+                            + [round(max(vals), 1)])
+        write("percentiles.csv", ["metric", "n"] + [f"p{p}" for p in PERCENTILES] + ["max"], rows)
+        lines.append("== percentiles (ms, also in percentiles.csv)")
+        lines.append(f"  {'metric':<36} {'n':>5} " + " ".join(f"{'p' + str(p):>7}" for p in PERCENTILES)
+                     + f" {'max':>7}")
+        for r in rows:
+            lines.append(f"  {r[0]:<36} {r[1]:>5} " + " ".join(f"{v:>7.1f}" for v in r[2:]))
+        lines.append("")
+
         pi95 = pct(tot["on"], 95)
         if pi95 is not None:
             lo = ESP_MS[0] + BLE_MS[0] + pct(tot["on"], 50)
@@ -415,6 +496,19 @@ class Perf:
         return failed
 
 
+def clock_server():
+    """Answers bridge.py's clock pings with this pi's time, so the two logs can be lined up."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("0.0.0.0", 5005))
+    except OSError as e:
+        print(f"[PERF] clock server off: {e}", flush=True)
+        return
+    while True:
+        _, addr = sock.recvfrom(16)
+        sock.sendto(struct.pack("<d", time.time()), addr)
+
+
 def drive(perf, scenarios, prompt):
     try:
         if not perf.first_flip.wait(30):
@@ -424,7 +518,11 @@ def drive(perf, scenarios, prompt):
             threading.Thread(target=perf.synthetic_radar, daemon=True).start()
         # HUD starts on the debug screen, which doesn't show the radar alert. long press to leave it
         post(perf.q, 4, "encoder", {"action": HUDAction.LONG_PRESS, "cmd": "toggle_debug"})
-        time.sleep(3)
+        time.sleep(1)
+        # knob to speed (mode 2) so gps speed is on screen
+        for _ in range(2):
+            post(perf.q, 4, "encoder", {"action": HUDAction.SCROLL_CW, "cmd": "NONE"})
+        time.sleep(2)
         for i, (name, secs, real_text, synth_text) in enumerate(scenarios, 1):
             perf.scenario = "between"
             print(f"\n[PERF] {i}/{len(scenarios)} {name} ({secs}s): "
@@ -452,13 +550,18 @@ def run():
 
     if args.soak:
         scenarios = [("soak", int(args.soak * 60), "Ride normally on the helmet battery.",
-                      "approach pattern the whole time")]
+                      "ride pattern the whole time")]
     elif args.only:
         scenarios = [s for s in SCENARIOS if s[0] in args.only.split(",")]
     else:
         scenarios = SCENARIOS
 
     perf = Perf(args.synthetic)
+    try:
+        perf.ntp = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                                  capture_output=True, text=True, timeout=5).stdout.strip() == "yes"
+    except Exception:
+        perf.ntp = False
     patched = []
 
     def mp(obj, name, val):
@@ -467,6 +570,9 @@ def run():
     perf.install(mp)
     sys.argv = ["main.py"] + (["--window"] if args.window else [])
 
+    # own process so it answers right away instead of waiting on the hud for the GIL
+    clock = multiprocessing.Process(target=clock_server, daemon=True)
+    clock.start()
     threading.Thread(target=perf.sample_system, daemon=True).start()
     threading.Thread(target=drive, args=(perf, scenarios, not args.no_prompt), daemon=True).start()
     failed = 0
@@ -476,6 +582,7 @@ def run():
         perf.stop.set()
         for obj, name, val in reversed(patched):
             setattr(obj, name, val)
+        clock.terminate()
         failed = perf.report(args.out, scenarios)
     sys.exit(1 if failed else 0)
 
