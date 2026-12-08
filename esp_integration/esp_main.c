@@ -6,6 +6,8 @@
 QueueHandle_t radarQueue;
 
 void setup() {
+    // USB serial: debug logs. Also the radar bridge link when bridging from a laptop
+    // (BRIDGE_OVER_PI_UART commented out in radar.cpp); the Pi bridge uses UART2 instead.
     // FIX 1: the Python bridge (Radar_Bridge, ESP_BAUD) opens this port at 921600.
     //        Old code used 115200 -> both directions were garbage, so the radar
     //        never got its config and the ESP never got valid radar frames.

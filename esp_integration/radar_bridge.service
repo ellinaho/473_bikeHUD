@@ -1,0 +1,19 @@
+# Runs bridge.py on the Pi Zero W at boot and restarts it if it exits.
+# Install (on the Pi, as your normal user):
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/473_bikeHUD/esp_integration/radar_bridge.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now radar_bridge
+#   sudo loginctl enable-linger $USER      # start at boot without logging in
+# Logs: journalctl --user -u radar_bridge -f
+
+[Unit]
+Description=bikeHUD radar <-> ESP32 serial bridge
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/473_bikeHUD/esp_integration/bridge.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

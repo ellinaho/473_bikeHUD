@@ -1,59 +1,49 @@
-import argparse
-import csv
 import os
 import serial
-import subprocess
 import threading
 import time
 import sys
 
-RADAR_CLI_PORT = "/dev/cu.usbserial-0136FE950"   # Radar CLI, 115200 baud
-RADAR_DATA_PORT = "/dev/cu.usbserial-0136FE951"  # Radar binary output, 921600 baud
-ESP32_PORT = "/dev/cu.wchusbserial140"      # ESP32 USB serial
+# Serial ports. Defaults depend on where the bridge runs; any of them can be
+# overridden with an environment variable of the same name, e.g.
+#   RADAR_CLI_PORT=/dev/ttyUSB1 python3 bridge.py
+if sys.platform == "darwin":
+    # Laptop: radar over USB, ESP32 over its USB cable
+    # (comment out BRIDGE_OVER_PI_UART in radar.cpp for this setup)
+    _defaults = {
+        "RADAR_CLI_PORT": "/dev/cu.usbserial-0136FE950",
+        "RADAR_DATA_PORT": "/dev/cu.usbserial-0136FE951",
+        "ESP32_PORT": "/dev/cu.wchusbserial130",
+    }
+else:
+    # Pi Zero W: radar on the Pi's USB port (it shows up as two serial ports;
+    # check with `ls -l /dev/serial/by-id`), ESP32 on the Pi's UART
+    # (GPIO14 TX -> ESP IO26, GPIO15 RX <- ESP IO25). /dev/serial0 is that UART.
+    _defaults = {
+        "RADAR_CLI_PORT": "/dev/ttyUSB0",
+        "RADAR_DATA_PORT": "/dev/ttyUSB1",
+        "ESP32_PORT": "/dev/serial0",
+    }
+
+RADAR_CLI_PORT = os.environ.get("RADAR_CLI_PORT", _defaults["RADAR_CLI_PORT"])     # Radar CLI, 115200 baud
+RADAR_DATA_PORT = os.environ.get("RADAR_DATA_PORT", _defaults["RADAR_DATA_PORT"])  # Radar binary output, 921600 baud
+ESP32_PORT = os.environ.get("ESP32_PORT", _defaults["ESP32_PORT"])                 # ESP32 link
 
 CLI_BAUD = 115200
 DATA_BAUD = 921600
-ESP_BAUD = 921600
+ESP_BAUD = 921600   # must match BRIDGE_BAUD in radar.cpp
 
 running = True
 
-# latency logging (optional)
-#   --log FILE  save every ESP decision (THREAT_DETECTED / CLEAR) with laptop time in ms
-#   --pi HOST   also log the laptop -> pi clock offset every 10 s (runs clock_ping.py,
-#               hud_perf.py on the pi answers on udp 5005)
-ap = argparse.ArgumentParser()
-ap.add_argument("--log", help="csv file for ESP decisions + clock offsets")
-ap.add_argument("--pi", help="pi address, for the clock offset")
-args = ap.parse_args()
+# Every reader thread blocks in read() until bytes arrive (no polling), so the bridge
+# idles near 0% CPU on a Pi Zero. read() returns as soon as data shows up; this timeout
+# only limits how long a thread waits before re-checking `running` on shutdown.
+READ_TIMEOUT_S = 0.5
 
-log_lock = threading.Lock()
-log_file = open(args.log, "w", newline="") if args.log else None
-log_csv = csv.writer(log_file) if log_file else None
-if log_csv:
-    log_csv.writerow(["laptop_ms", "event", "dist_m", "pi_offset_ms", "rtt_ms"])
-
-
-def log_row(*row):
-    if log_csv:
-        with log_lock:
-            log_csv.writerow(row)
-            log_file.flush()
-
-
-def read_pi_offsets():
-    """Runs clock_ping.py in its own process and logs each offset it prints."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clock_ping.py")
-    proc = subprocess.Popen([sys.executable, script, args.pi], stdout=subprocess.PIPE, text=True)
-    for line in proc.stdout:
-        parts = line.split()
-        if parts[0] == "none":
-            print("[CLOCK]", line.strip()[5:])
-        else:
-            log_row(parts[0], "OFFSET", "", parts[1], parts[2])
-        if not running:
-            break
-    proc.terminate()
-
+# The ESP prints CLEAR / THREAT_DETECTED once per radar frame (~10 Hz), the same rate it
+# sends packets to the HUD over BLE. Every line is printed, so the terminal shows that rate.
+# BRIDGE_VERBOSE=0 prints only when it changes between CLEAR and THREAT (less log spam).
+VERBOSE = os.environ.get("BRIDGE_VERBOSE", "1") == "1"
 
 # Commands that should be forwarded to the radar CLI.
 CLI_COMMANDS = (
@@ -87,13 +77,13 @@ CLI_COMMANDS = (
 
 try:
     ser_cli = serial.Serial(
-        RADAR_CLI_PORT, CLI_BAUD, timeout=0.02
+        RADAR_CLI_PORT, CLI_BAUD, timeout=READ_TIMEOUT_S
     )
     ser_data = serial.Serial(
-        RADAR_DATA_PORT, DATA_BAUD, timeout=0.02
+        RADAR_DATA_PORT, DATA_BAUD, timeout=READ_TIMEOUT_S
     )
     ser_esp = serial.Serial(
-        ESP32_PORT, ESP_BAUD, timeout=0.02,
+        ESP32_PORT, ESP_BAUD, timeout=READ_TIMEOUT_S,
         write_timeout=1
     )
 
@@ -108,7 +98,6 @@ try:
     print(f"CLI:  {RADAR_CLI_PORT} @ {CLI_BAUD}")
     print(f"DATA: {RADAR_DATA_PORT} @ {DATA_BAUD}")
     print(f"ESP:  {ESP32_PORT} @ {ESP_BAUD}")
-    print("Start/reset the ESP32 now if it has not sent its configuration.")
     print("Press Ctrl+C to stop.\n")
 
 except (serial.SerialException, OSError) as e:
@@ -116,16 +105,30 @@ except (serial.SerialException, OSError) as e:
     sys.exit(1)
 
 
+# Token the ESP firmware (radar.cpp, USB_BRIDGE mode) watches for; on receipt
+# it re-sends the radar config. Must match CFG_REQUEST_TOKEN in radar.cpp.
+CFG_REQUEST = b"\nSEND_RADAR_CFG\n"
+CFG_RETRY_S = 3.0
+
+esp_write_lock = threading.Lock()   # radar data and config requests share ser_esp
+esp_config_started = threading.Event()
+
+
+def esp_write(data):
+    with esp_write_lock:
+        ser_esp.write(data)
+
+
 def forward_esp_commands():
     """Read ESP32 text output and forward recognized CLI commands."""
     line_buffer = bytearray()
+    last_status = None   # "CLEAR" or "THREAT_DETECTED": print those only when they change
 
     while running:
         try:
             chunk = ser_esp.read(ser_esp.in_waiting or 1)
             if not chunk:
                 continue
-            t_line = time.time()   # when the end of the line got here
 
             line_buffer.extend(chunk)
 
@@ -142,16 +145,17 @@ def forward_esp_commands():
 
                 command = line.split()[0]
 
-                # the esp prints this right when it sends the radar packet over ble
-                if log_csv and command in ("THREAT_DETECTED", "CLEAR"):
-                    dist = line.rsplit(" ", 1)[-1] if command == "THREAT_DETECTED" else ""
-                    log_row(f"{t_line * 1000:.1f}", command, dist, "", "")
-                    continue
+                if command == "ESP32_READY":
+                    esp_config_started.set()
 
                 if command in CLI_COMMANDS:
                     print(f"\n[ESP32 -> RADAR CLI] {line}")
                     ser_cli.write((line + "\r\n").encode("utf-8"))
                     ser_cli.flush()
+                elif command in ("CLEAR", "THREAT_DETECTED"):
+                    if VERBOSE or command != last_status:
+                        print(f"[ESP32] {line}")
+                        last_status = command
                 else:
                     print(f"[ESP32] {line}")
 
@@ -184,16 +188,13 @@ def forward_radar_data():
 
     while running:
         try:
-            waiting = ser_data.in_waiting
-
-            if waiting:
-                raw = ser_data.read(min(waiting, 4096))
-                if raw:
-                    ser_esp.write(raw)
-                    total_bytes += len(raw)
-            else:
-                # don't spin, so the other threads (and their timestamps) aren't held up
-                time.sleep(0.001)
+            # Blocks until at least 1 byte arrives, then takes everything already
+            # buffered. (The old loop polled in_waiting with no sleep: a busy loop
+            # that kept one CPU core at 100%.)
+            raw = ser_data.read(ser_data.in_waiting or 1)
+            if raw:
+                esp_write(raw)
+                total_bytes += len(raw)
 
             now = time.monotonic()
             if now - last_report >= 2.0:
@@ -211,13 +212,26 @@ threads = [
     threading.Thread(target=read_radar_cli, daemon=True),
     threading.Thread(target=forward_radar_data, daemon=True),
 ]
-if args.pi:
-    threads.append(threading.Thread(target=read_pi_offsets, daemon=True))
 
 for thread in threads:
     thread.start()
 
 try:
+    # Ask the ESP for its config until it starts sending it. If the ESP boots
+    # while the bridge is already running, it sends ESP32_READY on its own.
+    last_request = 0.0
+    while not esp_config_started.is_set():
+        now = time.monotonic()
+        if now - last_request >= CFG_RETRY_S:
+            print("[BRIDGE] Requesting radar config from ESP32...")
+            try:
+                esp_write(CFG_REQUEST)
+            except (serial.SerialException, OSError) as e:
+                print("[ESP32 serial error]", e)
+            last_request = now
+        time.sleep(0.1)
+    print("[BRIDGE] ESP32 is sending radar config.")
+
     while True:
         time.sleep(0.5)
 
@@ -227,10 +241,9 @@ except KeyboardInterrupt:
 finally:
     running = False
 
-    for port in (ser_cli, ser_data, ser_esp, log_file):
+    for port in (ser_cli, ser_data, ser_esp):
         try:
-            if port is not None:
-                port.close()
+            port.close()
         except Exception:
             pass
 
