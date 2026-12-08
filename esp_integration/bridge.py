@@ -5,7 +5,7 @@ import sys
 
 RADAR_CLI_PORT = "/dev/cu.usbserial-0136FE950"   # Radar CLI, 115200 baud
 RADAR_DATA_PORT = "/dev/cu.usbserial-0136FE951"  # Radar binary output, 921600 baud
-ESP32_PORT = "/dev/cu.wchusbserial140"      # ESP32 USB serial
+ESP32_PORT = "/dev/cu.wchusbserial130"        # ESP32 USB serial (custom PCB, CP2102N)
 
 CLI_BAUD = 115200
 DATA_BAUD = 921600
@@ -66,12 +66,25 @@ try:
     print(f"CLI:  {RADAR_CLI_PORT} @ {CLI_BAUD}")
     print(f"DATA: {RADAR_DATA_PORT} @ {DATA_BAUD}")
     print(f"ESP:  {ESP32_PORT} @ {ESP_BAUD}")
-    print("Start/reset the ESP32 now if it has not sent its configuration.")
     print("Press Ctrl+C to stop.\n")
 
 except (serial.SerialException, OSError) as e:
     print("Could not open a serial port:", e)
     sys.exit(1)
+
+
+# Token the ESP firmware (radar.cpp, USB_BRIDGE mode) watches for; on receipt
+# it re-sends the radar config. Must match CFG_REQUEST_TOKEN in radar.cpp.
+CFG_REQUEST = b"\nSEND_RADAR_CFG\n"
+CFG_RETRY_S = 3.0
+
+esp_write_lock = threading.Lock()   # radar data and config requests share ser_esp
+esp_config_started = threading.Event()
+
+
+def esp_write(data):
+    with esp_write_lock:
+        ser_esp.write(data)
 
 
 def forward_esp_commands():
@@ -98,6 +111,9 @@ def forward_esp_commands():
                     continue
 
                 command = line.split()[0]
+
+                if command == "ESP32_READY":
+                    esp_config_started.set()
 
                 if command in CLI_COMMANDS:
                     print(f"\n[ESP32 -> RADAR CLI] {line}")
@@ -140,7 +156,7 @@ def forward_radar_data():
             if waiting:
                 raw = ser_data.read(min(waiting, 4096))
                 if raw:
-                    ser_esp.write(raw)
+                    esp_write(raw)
                     total_bytes += len(raw)
 
             now = time.monotonic()
@@ -164,6 +180,21 @@ for thread in threads:
     thread.start()
 
 try:
+    # Ask the ESP for its config until it starts sending it. If the ESP boots
+    # while the bridge is already running, it sends ESP32_READY on its own.
+    last_request = 0.0
+    while not esp_config_started.is_set():
+        now = time.monotonic()
+        if now - last_request >= CFG_RETRY_S:
+            print("[BRIDGE] Requesting radar config from ESP32...")
+            try:
+                esp_write(CFG_REQUEST)
+            except (serial.SerialException, OSError) as e:
+                print("[ESP32 serial error]", e)
+            last_request = now
+        time.sleep(0.1)
+    print("[BRIDGE] ESP32 is sending radar config.")
+
     while True:
         time.sleep(0.5)
 

@@ -21,7 +21,7 @@ static const char* RADAR_CONFIG_COMMANDS[] = {
     "adcCfg 2 1", "adcbufCfg -1 0 1 1 1",
     "profileCfg 0 60 359 7 57.14 0 0 70 1 256 5209 0 0 158",
     "chirpCfg 0 0 0 0 0 0 0 1", "chirpCfg 1 1 0 0 0 0 0 2", "chirpCfg 2 2 0 0 0 0 0 4",
-    "frameCfg 0 2 16 0 100 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
+    "frameCfg 0 2 32 0 100 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
     "cfarCfg -1 0 2 8 4 3 0 10 1", "cfarCfg -1 1 0 4 2 3 1 10 1",
     "multiObjBeamForming -1 1 0.5", "clutterRemoval -1 0",
     "calibDcRangeSig -1 0 -5 8 256", "extendedMaxVelocity -1 0",
@@ -44,22 +44,41 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // --- detection parameters --- 
 // changed to workbench testing 
 #define MIN_REAR_DIST_M    0.00f
-#define MAX_REAR_DIST_M    10.0f
+#define MAX_REAR_DIST_M    5.0f
 #define MAX_LANE_OFFSET_M  6.0f
-#define MIN_APPROACH_VEL_MS -0.5f
+#define MIN_APPROACH_VEL_MS -0.3f   // cluster average velocity below this = approaching
 
-// --- false-alarm filter (stops single noisy frames from flickering the HUD alert) ---
+// --- approach filter: only alert on a person/target that keeps closing in ("simulated car") ---
 // The radar runs at 10 Hz (frameCfg ... 100 ms), so 1 frame = 100 ms.
-// [TUNE] CONFIRM_FRAMES: target must show up this many frames IN A ROW before it's reported.
-//        Higher = fewer false alarms but slower alerts (3 frames = ~200 ms extra delay).
-// [TUNE] CLEAR_FRAMES: once confirmed, keep reporting the last target until it has been missing
-//        this many frames in a row. Stops a real car from blinking off for one dropped frame.
-// [TUNE] MAX_JUMP_M: a detection only counts toward CONFIRM_FRAMES if it's within this distance of
-//        the previous frame's detection (same target). 1.5 m/frame = 15 m/s closing speed.
-//        Random noise points jump around, so they never build a streak.
-#define CONFIRM_FRAMES 3
-#define CLEAR_FRAMES   2
-#define MAX_JUMP_M     1.5f
+// A single radar point is unreliable for direction: when someone walks AWAY, their swinging
+// arms/legs still produce some points moving toward the radar, and the closest point hops
+// between body parts. So each frame we group all the moving points around the target into
+// one cluster and use the cluster's AVERAGE distance and AVERAGE velocity instead.
+// [TUNE] MOVING_VEL_MS:   points slower than this (either direction) are treated as static and ignored.
+// [TUNE] CLUSTER_GATE_M:  moving points within this distance of the target belong to it (one person).
+// [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (5 = 0.5 s).
+// [TUNE] MIN_APPROACH_HITS: of those frames, how many must have the cluster moving toward the radar.
+// [TUNE] MIN_CLOSED_M:    smoothed distance must have dropped at least this much since tracking began.
+// [TUNE] MIN_AVG_SPEED_MS: average closing speed over the track.
+// [TUNE] AWAY_VEL_MS:     cluster average velocity above this = moving away; AWAY_FRAMES of those resets.
+// [TUNE] MAX_BACKOFF_M:   if the target gets this much farther than its closest point, the track resets.
+// [TUNE] GAP_FRAMES:      frames with no moving target tolerated mid-track.
+// [TUNE] CLEAR_FRAMES:    once alerting, keep the alert through this many missing frames.
+// [TUNE] SMOOTH_ALPHA:    EMA weight for new distance samples (lower = smoother, laggier).
+#define MOVING_VEL_MS     0.3f
+#define CLUSTER_GATE_M    0.8f
+#define APPROACH_FRAMES   5
+#define MIN_APPROACH_HITS 4
+#define MIN_CLOSED_M      0.5f
+#define MIN_AVG_SPEED_MS  0.3f
+#define AWAY_VEL_MS       0.1f
+#define AWAY_FRAMES       2
+#define MAX_BACKOFF_M     0.3f
+#define GAP_FRAMES        5
+#define CLEAR_FRAMES      5
+#define SMOOTH_ALPHA      0.5f
+#define FRAME_PERIOD_S    0.1f
+#define MAX_POINTS        128
 
 static const uint8_t MAGIC_WORD[8] = {0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07};
 
@@ -93,41 +112,92 @@ static size_t expectedPacketLength = 0;
 static uint8_t syncBuffer[8] = {0};
 static bool collectingPacket = false;
 
-// false-alarm filter state (persists between frames)
-static uint8_t hitStreak = 0;     // consecutive frames with a matching detection
-static uint8_t missStreak = 0;    // consecutive empty frames while confirmed
-static bool confirmed = false;    // currently reporting a threat
-static VehicleThreat lastRaw = {999.0f, 0.0f, 0.0f, false};   // previous frame's raw detection
+// One frame's target: the cluster of moving points around the person.
+struct Cluster {
+    bool  found;
+    float dist;      // average distance of the cluster's points (m)
+    float vel;       // average radial velocity (m/s, negative = toward the radar)
+    float angleDeg;  // angle of the cluster's average position
+};
 
-// Takes this frame's raw closest detection, returns what should actually be reported.
-static VehicleThreat confirmThreat(const VehicleThreat& raw) {
-    VehicleThreat out = raw;
+// approach tracker state (persists between frames)
+static bool     tracking = false;     // following a target
+static bool     confirmed = false;    // currently reporting a threat
+static uint16_t trackFrames = 0;      // frames since the track started (incl. gaps)
+static uint16_t approachHits = 0;     // frames on this track where the cluster was approaching
+static uint8_t  missStreak = 0;       // consecutive frames with no target
+static uint8_t  awayStreak = 0;       // consecutive frames with the cluster moving away
+static float    smoothDist = 0.0f;    // EMA of the target's distance
+static float    startDist = 0.0f;     // smoothed distance when the track started
+static float    minDist = 0.0f;       // closest smoothed distance seen on this track
+static VehicleThreat lastGood = {999.0f, 0.0f, 0.0f, false};
 
-    if (raw.isValid) {
-        missStreak = 0;
-        bool sameTarget = lastRaw.isValid && fabsf(raw.distance_m - lastRaw.distance_m) <= MAX_JUMP_M;
-        if (!sameTarget) {
-            hitStreak = 1;                 // new / jumped target: start counting again
-        } else if (hitStreak < CONFIRM_FRAMES) {
-            hitStreak++;
-        }
-        if (hitStreak >= CONFIRM_FRAMES) confirmed = true;
-        lastRaw = raw;
-        out.isValid = confirmed;           // not confirmed yet -> reported as no threat
-        return out;
-    }
-
-    // nothing detected this frame
-    hitStreak = 0;
-    lastRaw.isValid = false;
-    if (confirmed && ++missStreak < CLEAR_FRAMES) {
-        out = lastRaw;                     // briefly keep showing the last confirmed target
-        out.isValid = true;
-        return out;
-    }
+static void resetTrack() {
+    tracking = false;
     confirmed = false;
+    trackFrames = 0;
+    approachHits = 0;
     missStreak = 0;
-    return out;                            // isValid = false, distance 999
+    awayStreak = 0;
+}
+
+static void startTrack(const Cluster& c) {
+    resetTrack();
+    tracking = true;
+    trackFrames = 1;
+    approachHits = (c.vel < MIN_APPROACH_VEL_MS) ? 1 : 0;
+    smoothDist = startDist = minDist = c.dist;
+}
+
+// Takes this frame's target cluster, returns what should actually be reported.
+static VehicleThreat confirmThreat(const Cluster& c) {
+    VehicleThreat none = {999.0f, 0.0f, 0.0f, false};
+
+    if (!c.found) {
+        if (!tracking) return none;
+        missStreak++;
+        trackFrames++;
+        if (confirmed) {
+            if (missStreak < CLEAR_FRAMES) return lastGood;   // ride through short dropouts
+            resetTrack();
+            return none;
+        }
+        if (missStreak > GAP_FRAMES) resetTrack();            // stopped moving: forget it
+        return none;
+    }
+
+    if (!tracking || fabsf(c.dist - smoothDist) > CLUSTER_GATE_M * (missStreak + 1)) {
+        // nothing tracked yet, or a different object: start over (drops any alert)
+        startTrack(c);
+        return none;
+    }
+
+    missStreak = 0;
+    trackFrames++;
+    smoothDist += SMOOTH_ALPHA * (c.dist - smoothDist);
+    if (smoothDist < minDist) minDist = smoothDist;
+    if (c.vel < MIN_APPROACH_VEL_MS) approachHits++;
+    awayStreak = (c.vel > AWAY_VEL_MS) ? awayStreak + 1 : 0;
+
+    // walking away (by velocity or by distance) -> not an approach: start over
+    if (awayStreak >= AWAY_FRAMES || smoothDist > minDist + MAX_BACKOFF_M) {
+        startTrack(c);
+        return none;
+    }
+
+    float closed = startDist - smoothDist;
+    float avgSpeed = closed / (trackFrames * FRAME_PERIOD_S);
+    if (!confirmed && trackFrames >= APPROACH_FRAMES && approachHits >= MIN_APPROACH_HITS &&
+        closed >= MIN_CLOSED_M && avgSpeed >= MIN_AVG_SPEED_MS) {
+        confirmed = true;
+    }
+    if (!confirmed) return none;
+
+    lastGood.distance_m = smoothDist;
+    lastGood.approach_angle_deg = c.angleDeg;
+    lastGood.closing_speed_mps = (c.vel < 0.0f) ? -c.vel : 0.0f;
+    lastGood.isValid = true;
+    return lastGood;
 }
 
 // ---------------------------------------------------------
@@ -153,6 +223,37 @@ void sendRadarConfiguration() {
 #endif
 }
 
+#ifdef USE_USB_BRIDGE
+// ---------------------------------------------------------
+// CONFIG REQUEST FROM BRIDGE
+// bridge.py sends this token when it starts, so the ESP re-sends the radar
+// config without a manual reset. The token's first char ('S') appears nowhere
+// else in it, so the simple matcher below never misses a match.
+// ---------------------------------------------------------
+static const char CFG_REQUEST_TOKEN[] = "SEND_RADAR_CFG";
+static const size_t CFG_REQUEST_LEN = sizeof(CFG_REQUEST_TOKEN) - 1;
+static size_t cfgRequestMatch = 0;
+
+static bool isConfigRequest(uint8_t b) {
+    if (b == (uint8_t)CFG_REQUEST_TOKEN[cfgRequestMatch]) {
+        if (++cfgRequestMatch == CFG_REQUEST_LEN) {
+            cfgRequestMatch = 0;
+            return true;
+        }
+    } else {
+        cfgRequestMatch = (b == (uint8_t)CFG_REQUEST_TOKEN[0]) ? 1 : 0;
+    }
+    return false;
+}
+
+// Drop whatever arrived while we were busy sending config (e.g. a duplicate
+// request from the bridge), so it doesn't trigger a second config send.
+static void drainSerialInput() {
+    while (Serial.available() > 0) Serial.read();
+    cfgRequestMatch = 0;
+}
+#endif
+
 // ---------------------------------------------------------
 // HARDWARE INITIALIZATION
 // ---------------------------------------------------------
@@ -173,6 +274,10 @@ void setupRadarHardware() {
 #endif
 
     sendRadarConfiguration();
+
+#ifdef USE_USB_BRIDGE
+    drainSerialInput();
+#endif
 }
 
 // ---------------------------------------------------------
@@ -187,7 +292,9 @@ void processRadarPacket(const uint8_t* data, size_t length) {
     if (header.totalPacketLen != length || header.numTLVs > 64) return;
 
     size_t offset = HEADER_SIZE;
-    VehicleThreat primaryThreat = {999.0f, 0.0f, 0.0f, false};
+    // Collect every moving point in the detection zone (static clutter has ~0 velocity).
+    static float px[MAX_POINTS], py[MAX_POINTS], pd[MAX_POINTS], pv[MAX_POINTS];
+    uint32_t n = 0;
 
     for (uint32_t t = 0; t < header.numTLVs; t++) {
         if (offset + TLV_HEADER_SIZE > length) return;
@@ -205,26 +312,50 @@ void processRadarPacket(const uint8_t* data, size_t length) {
                 DetectedObject obj;
                 memcpy(&obj, data + offset + i * sizeof(DetectedObject), sizeof(DetectedObject));
 
-                if (obj.y >= MIN_REAR_DIST_M && obj.y <= MAX_REAR_DIST_M && fabs(obj.x) <= MAX_LANE_OFFSET_M) {
-                    if (obj.velocity < MIN_APPROACH_VEL_MS) {
-                        // FIX: Added the missing multiplication operators here
-                        float dist = sqrtf(obj.x * obj.x + obj.y * obj.y);
-                        
-                        if (dist < primaryThreat.distance_m) {
-                            primaryThreat.distance_m = dist;
-                            primaryThreat.approach_angle_deg = atan2f(obj.x, obj.y) * (180.0f / M_PI);
-                            primaryThreat.closing_speed_mps = fabsf(obj.velocity);
-                            primaryThreat.isValid = true;
-                        }
-                    }
+                if (obj.y >= MIN_REAR_DIST_M && obj.y <= MAX_REAR_DIST_M &&
+                    fabsf(obj.x) <= MAX_LANE_OFFSET_M && fabsf(obj.velocity) >= MOVING_VEL_MS &&
+                    n < MAX_POINTS) {
+                    px[n] = obj.x;
+                    py[n] = obj.y;
+                    pd[n] = sqrtf(obj.x * obj.x + obj.y * obj.y);
+                    pv[n] = obj.velocity;
+                    n++;
                 }
             }
         }
         offset += tlv.length;
     }
 
-    // only report targets that have been seen for CONFIRM_FRAMES frames in a row
-    primaryThreat = confirmThreat(primaryThreat);
+    // Pick the cluster centre: where we were tracking, or else the closest approaching point.
+    Cluster c = {false, 0.0f, 0.0f, 0.0f};
+    float seed = -1.0f;
+    if (tracking) {
+        seed = smoothDist;
+    } else {
+        for (uint32_t k = 0; k < n; k++) {
+            if (pv[k] < MIN_APPROACH_VEL_MS && (seed < 0.0f || pd[k] < seed)) seed = pd[k];
+        }
+    }
+    if (seed >= 0.0f) {
+        float gate = CLUSTER_GATE_M * (missStreak + 1);
+        float sd = 0.0f, sv = 0.0f, sx = 0.0f, sy = 0.0f;
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            if (fabsf(pd[k] - seed) <= gate) {
+                sd += pd[k]; sv += pv[k]; sx += px[k]; sy += py[k];
+                m++;
+            }
+        }
+        if (m > 0) {
+            c.found = true;
+            c.dist = sd / m;
+            c.vel = sv / m;
+            c.angleDeg = atan2f(sx / m, sy / m) * (180.0f / M_PI);
+        }
+    }
+
+    // only report a target that has been continuously approaching (see approach filter above)
+    VehicleThreat primaryThreat = confirmThreat(c);
 
     // FIX: Restructured this entire block so xQueueSend happens unconditionally
     if (primaryThreat.isValid) {
@@ -306,6 +437,13 @@ void readRadarTask(void *pvParameters) {
         // Read binary data funneled down the laptop USB cable
         while (Serial.available() > 0) {
             uint8_t value = (uint8_t)Serial.read();
+            if (isConfigRequest(value)) {
+                // bridge.py (re)started: resend config, then resync on the next frame
+                resetPacketParser();
+                sendRadarConfiguration();
+                drainSerialInput();
+                break;
+            }
             receiveRadarByte(value);
         }
 #else
