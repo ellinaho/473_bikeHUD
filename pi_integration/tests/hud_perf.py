@@ -17,7 +17,7 @@ Run on the Pi from the repo root, with the service stopped:
 
 Results go to perf_<time>/ (summary.txt, alerts.csv, radar.csv, system.csv).
 radar.csv and alerts.csv have pi_ms (epoch ms) so join_latency.py can line them up with the
-ESP log from bridge.py --log. This script answers the bridge's clock pings on udp 5005.
+bridge log from bridge.py --log. This script answers the bridge's clock pings on udp 5005.
 Exit code is 1 if a requirement fails.
 """
 
@@ -41,14 +41,15 @@ import pygame  # noqa: E402
 import ble_watchdog  # noqa: E402
 import display  # noqa: E402
 import main  # noqa: E402
-from encoder import HUDAction, HUDMode  # noqa: E402
+from encoder import HUDAction  # noqa: E402
 from events import post  # noqa: E402
 
 # pass/fail limits, placeholders until we agree on real numbers. None = report only
 REQUIREMENTS = {
     "on_p95_ms": 67,            # threat packet -> alert on screen (two frames at 30 fps)
-    "off_p95_ms": 67,           # clear packet -> alert gone
-    "clear_max_ms": 600,        # radar link lost -> alert gone
+    "off_p95_ms": 67,           # end of the threat hold (THREAT_HOLD_S) -> alert gone
+    # radar link lost -> alert gone. the last threat stays fresh RADAR_STALE_S, then the hold runs
+    "clear_max_ms": (display.RADAR_STALE_S + display.THREAT_HOLD_S) * 1000 + 100,
     "dropped": 0,               # threats received but never shown
     "idle_false_alerts": 0,     # alerts during "idle"
     "flicker": 0,               # alerts shorter than FLICKER_MS
@@ -58,7 +59,7 @@ REQUIREMENTS = {
 }
 
 # rough numbers for the part we can't measure on the pi
-ESP_DETECT_MS = (200, 300)      # radar frame (100 ms) + 3 frame confirm filter
+ESP_DETECT_MS = (500, 700)      # approach filter: 5+ frames (0.5 s) closing in + 1 frame. join_latency.py measures it
 BLE_MS = (15, 50)               # BlueZ connection interval 30-50 ms
 
 # name, seconds, real radar instructions, synthetic description
@@ -174,7 +175,7 @@ class Perf:
         if flip_t is not None:
             self.render_ms.setdefault(sc, []).append((flip_t - t0) * 1000)
 
-        first_on = first_off = None
+        first_on = None
         for src, t_post, data in self.batch:
             if src == "radar":
                 threat = data.get("tier", 0) > 0
@@ -182,8 +183,6 @@ class Perf:
                 self.last_radar_t = t_post
                 if threat:
                     first_on = first_on or t_post
-                else:
-                    first_off = first_off or t_post
             elif src == "ble":
                 self.ble = data
         self.batch = []
@@ -200,11 +199,14 @@ class Perf:
                 self.alerts.append((sc, "on", round((flip_t - first_on) * 1000, 2), wall))
             self.alert_since = flip_t
         else:
-            if first_off is not None:
-                self.alerts.append((sc, "off", round((flip_t - first_off) * 1000, 2), wall))
-            elif self.last_radar_t:
-                # no clear packet, the display timed the alert out
+            if self.last_radar_t and flip_t - self.last_radar_t > display.RADAR_STALE_S:
+                # no packets for a while, the display timed the alert out
                 self.alerts.append((sc, "stale_off", round((flip_t - self.last_radar_t) * 1000, 2), wall))
+            elif display._last_threat:
+                # the alert stays up THREAT_HOLD_S after the display last saw the threat, on purpose.
+                # time from the end of that hold
+                due = display._last_threat + display.THREAT_HOLD_S
+                self.alerts.append((sc, "off", round((flip_t - due) * 1000, 2), wall))
             if self.alert_since:
                 self.alert_lengths.setdefault(sc, []).append((flip_t - self.alert_since) * 1000)
         self.alert_on = visible
@@ -344,7 +346,7 @@ class Perf:
 
             lines += [f"== {name}",
                       f"  alert on   packet -> screen  {fmt(on)}",
-                      f"  alert off  packet -> screen  {fmt(off)}",
+                      f"  alert off  hold end -> screen {fmt(off)}",
                       f"  alert off  link lost         {fmt(clear)}",
                       f"  alerts {len(lens)}  dropped {dropped}  flicker {flicker}  length {fmt(lens)}",
                       f"  radar packets {len(rt)} ({len(rt) / dur if dur else 0:.1f}/s)  gaps >{GAP_MS} ms "
@@ -437,8 +439,8 @@ def drive(perf, scenarios, prompt):
             return
         if perf.synthetic:
             threading.Thread(target=perf.synthetic_radar, daemon=True).start()
-        # HUD starts on the debug screen, which doesn't show the radar alert. one click to leave it
-        post(perf.q, 4, "encoder", {"mode": HUDMode.MODE0, "action": HUDAction.SHORT_PRESS, "cmd": "click_only"})
+        # HUD starts on the debug screen, which doesn't show the radar alert. long press to leave it
+        post(perf.q, 4, "encoder", {"action": HUDAction.LONG_PRESS, "cmd": "toggle_debug"})
         time.sleep(3)
         for i, (name, secs, real_text, synth_text) in enumerate(scenarios, 1):
             perf.scenario = "between"

@@ -1,18 +1,24 @@
 """
-Lines up the ESP log from bridge.py with the pi log from hud_perf.py and prints the
-latency of each leg for every alert change:
+Lines up the bridge log (bridge.py --log, on the pi zero w) with the HUD log (hud_perf.py,
+on the pi zero 2 w) and prints the latency of each step for every alert change:
 
-  esp sends packet  --ble-->  pi gets packet  --pi-->  alert on screen
-  (bridge.py --log)           (radar.csv)              (alerts.csv)
+  approach starts  -->  frame arrives  -->  esp answer  --ble-->  HUD gets packet  -->  on screen
+  (first frame with      (FRAME row)        (THREAT_DETECTED       (radar.csv)            (alerts.csv)
+   approaching points)                       / CLEAR row)
 
-The two machines have different clocks. bridge.py --pi measures the offset between them
+  filter    first approaching frame -> THREAT_DETECTED. the esp waits ~0.5 s on purpose
+  esp       frame -> esp answer for the same frame (uart both ways + esp parsing)
+  ble       esp answer -> HUD pi gets the packet
+  hud       HUD pi gets the packet -> alert drawn
+
+The two pis have different clocks. bridge.py --pi measures the offset between them
 every 10 s, and this script uses the closest measurement for each event.
 
 Usage:
-  python pi_integration/tests/join_latency.py --esp esp_log.csv --pi perf_20261206_120000
+  python pi_integration/tests/join_latency.py --bridge bridge_log.csv --pi perf_20261206_120000
+  python pi_integration/tests/join_latency.py --bridge bridge_log.csv     (zero w steps only)
 
-Copy esp_log.csv from the laptop to the pi (or the perf folder to the laptop) first.
-Writes legs.csv into the perf folder.
+Writes legs.csv next to the bridge log (or into the perf folder).
 """
 
 import argparse
@@ -21,8 +27,10 @@ import csv
 import os
 import statistics
 
-MATCH_MS = 1000     # a leg longer than this is treated as no match
-EARLY_MS = 20       # allow the pi packet to look slightly "before" the esp line (clock error)
+MATCH_MS = 1000     # a step longer than this is treated as no match
+EARLY_MS = 20       # allow the HUD packet to look slightly "before" the esp line (clock error)
+FRAME_MS = 300      # an esp answer more than this after the last frame isn't for that frame
+GAP_FRAMES = 5      # same as radar.cpp: frames without a target before a track is dropped
 
 
 def pct(vals, p):
@@ -56,69 +64,116 @@ def first_after(rows, t0, state, early=0.0):
     return None
 
 
+def approach_start(frames, frame_times, t):
+    """First frame of the run of approaching frames that led to the alert at time t."""
+    i = bisect.bisect_right(frame_times, t) - 1
+    start, misses = None, 0
+    while i >= 0 and misses <= GAP_FRAMES:
+        if frames[i][1] > 0:
+            start, misses = frames[i][0], 0
+        else:
+            misses += 1
+        i -= 1
+    return start
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--esp", required=True, help="csv from bridge.py --log")
-    ap.add_argument("--pi", required=True, help="perf_<time> folder from hud_perf.py")
+    ap.add_argument("--bridge", required=True, help="csv from bridge.py --log")
+    ap.add_argument("--pi", help="perf_<time> folder from hud_perf.py")
     args = ap.parse_args()
 
-    esp, offsets = [], []
-    with open(args.esp) as f:
+    frames, esp, offsets = [], [], []
+    with open(args.bridge) as f:
         for r in csv.DictReader(f):
+            t = float(r["bridge_ms"])
             if r["event"] == "OFFSET":
-                offsets.append((float(r["laptop_ms"]), float(r["pi_offset_ms"]), float(r["rtt_ms"])))
+                offsets.append((t, float(r["pi_offset_ms"]), float(r["rtt_ms"])))
+            elif r["event"] == "FRAME":
+                frames.append((t, int(r["approaching"])))
             else:
-                esp.append((float(r["laptop_ms"]), r["event"] == "THREAT_DETECTED"))
-    if not offsets:
-        raise SystemExit("no clock offsets in the esp log, run bridge.py with --pi <pi address>")
-    off_times = [o[0] for o in offsets]
+                esp.append((t, r["event"] == "THREAT_DETECTED"))
+    frames.sort()
+    esp.sort()
+    frame_times = [f[0] for f in frames]
+    if not frames:
+        raise SystemExit("no FRAME rows in the bridge log, is the radar sending?")
 
-    def to_pi(laptop_ms):
-        i = bisect.bisect_left(off_times, laptop_ms)
-        near = min((j for j in (i - 1, i) if 0 <= j < len(offsets)), key=lambda j: abs(off_times[j] - laptop_ms))
-        return laptop_ms + offsets[near][1]
+    # esp: each answer vs the frame just before it
+    esp_ms = []
+    for t, _ in esp:
+        i = bisect.bisect_right(frame_times, t) - 1
+        if i >= 0 and t - frame_times[i] <= FRAME_MS:
+            esp_ms.append(t - frame_times[i])
 
-    with open(os.path.join(args.pi, "radar.csv")) as f:
-        rx = [(float(r["pi_ms"]), r["threat"] == "1") for r in csv.DictReader(f)]
-    with open(os.path.join(args.pi, "alerts.csv")) as f:
-        screen = sorted((float(r["pi_ms"]), r["kind"] == "on") for r in csv.DictReader(f)
-                        if r["kind"] in ("on", "off"))
+    def to_pi(ms):
+        i = bisect.bisect_left(off_times, ms)
+        near = min((j for j in (i - 1, i) if 0 <= j < len(offsets)), key=lambda j: abs(off_times[j] - ms))
+        return ms + offsets[near][1]
 
-    esp_changes = [(to_pi(ms), state) for ms, state in changes(esp)]
-    rx_changes = changes(rx)
+    rx_changes, screen = [], []
+    if args.pi:
+        if not offsets:
+            raise SystemExit("no clock offsets in the bridge log, run bridge.py with --pi <HUD pi address>")
+        off_times = [o[0] for o in offsets]
+        with open(os.path.join(args.pi, "radar.csv")) as f:
+            rx_changes = changes([(float(r["pi_ms"]), r["threat"] == "1") for r in csv.DictReader(f)])
+        with open(os.path.join(args.pi, "alerts.csv")) as f:
+            screen = sorted((float(r["pi_ms"]), r["kind"] == "on") for r in csv.DictReader(f)
+                            if r["kind"] in ("on", "off"))
 
     rows, lost = [], 0
-    for esp_ms, state in esp_changes:
-        rx_ms = first_after(rx_changes, esp_ms, state, EARLY_MS)
-        if rx_ms is None:
-            lost += 1
-            continue
-        scr_ms = first_after(screen, rx_ms, state)
-        rows.append((round(esp_ms, 1), "on" if state else "off", round(rx_ms - esp_ms, 2),
-                     round(scr_ms - rx_ms, 2) if scr_ms else "", round(scr_ms - esp_ms, 2) if scr_ms else ""))
+    for t, state in changes(esp)[1:]:   # the first row is the starting state, not a change
+        start = approach_start(frames, frame_times, t) if state else None
+        filt = round(t - start, 1) if start is not None else ""
+        ble = hud = total = ""
+        if args.pi:
+            esp_pi = to_pi(t)
+            rx = first_after(rx_changes, esp_pi, state, EARLY_MS)
+            if rx is None:
+                lost += 1
+            else:
+                ble = round(rx - esp_pi, 1)
+                scr = first_after(screen, rx, state)
+                if scr:
+                    hud = round(scr - rx, 1)
+                    if start is not None:
+                        total = round(scr - to_pi(start), 1)
+        rows.append((round(t, 1), "on" if state else "off", filt, ble, hud, total))
 
-    with open(os.path.join(args.pi, "legs.csv"), "w", newline="") as f:
+    out_dir = args.pi or os.path.dirname(os.path.abspath(args.bridge))
+    with open(os.path.join(out_dir, "legs.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["esp_pi_ms", "change", "ble_ms", "pi_ms", "esp_to_screen_ms"])
+        w.writerow(["bridge_ms", "change", "filter_ms", "ble_ms", "hud_ms", "approach_to_screen_ms"])
         w.writerows(rows)
 
-    rtts = [o[2] for o in offsets]
-    offs = [o[1] for o in offsets]
-    print(f"clock offset: {len(offsets)} measurements, drift {max(offs) - min(offs):.1f} ms, "
-          f"best rtt {min(rtts):.1f} ms (error about +/- {min(rtts) / 2:.1f} ms)")
+    gaps = [b - a for a, b in zip(frame_times, frame_times[1:])]
+    print(f"radar frames: {len(frames)}, gap p50 {statistics.median(gaps) if gaps else 0:.1f} ms, "
+          f"max {max(gaps) if gaps else 0:.1f} ms")
+    print(f"esp answers: {len(esp)} for {len(frames)} frames")
+    print(f"  esp        frame -> esp answer       {fmt(esp_ms)}")
+    if offsets:
+        rtts = [o[2] for o in offsets]
+        offs = [o[1] for o in offsets]
+        print(f"clock offset: {len(offsets)} measurements, drift {max(offs) - min(offs):.1f} ms, "
+              f"best rtt {min(rtts):.1f} ms (error about +/- {min(rtts) / 2:.1f} ms)")
     for kind in ("on", "off"):
         sel = [r for r in rows if r[1] == kind]
         print(f"\nalert {kind} ({len(sel)} changes)")
-        print(f"  ble        esp -> pi       {fmt([r[2] for r in sel])}")
-        print(f"  pi         pi -> screen    {fmt([r[3] for r in sel if r[3] != ''])}")
-        print(f"  total      esp -> screen   {fmt([r[4] for r in sel if r[4] != ''])}")
-    neg = sum(1 for r in rows if r[2] < 0)
+        if kind == "on":
+            print(f"  filter     approach -> esp alert   {fmt([r[2] for r in sel if r[2] != ''])}")
+        if args.pi:
+            print(f"  ble        esp -> HUD pi           {fmt([r[3] for r in sel if r[3] != ''])}")
+            print(f"  hud        HUD pi -> screen        {fmt([r[4] for r in sel if r[4] != ''])}")
+        if kind == "on" and args.pi:
+            print(f"  total      approach -> screen      {fmt([r[5] for r in sel if r[5] != ''])}")
+    neg = sum(1 for r in rows if r[3] != "" and r[3] < 0)
     if neg:
         print(f"\n{neg} ble times are negative, the clock offset is off. check rtt and drift above")
     if lost:
-        print(f"\n{lost} esp changes never showed up on the pi")
-    print(f"\nesp line timing comes from usb serial, which adds a few ms, so ble reads a little low.")
-    print(f"saved {os.path.join(args.pi, 'legs.csv')}")
+        print(f"\n{lost} esp changes never showed up on the HUD pi")
+    print("\nnot included: the radar's own time to see the target (up to one 100 ms frame + processing).")
+    print(f"saved {os.path.join(out_dir, 'legs.csv')}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,9 @@
+import argparse
+import csv
 import os
 import serial
+import struct
+import subprocess
 import threading
 import time
 import sys
@@ -34,6 +38,105 @@ DATA_BAUD = 921600
 ESP_BAUD = 921600   # must match BRIDGE_BAUD in radar.cpp
 
 running = True
+
+# latency logging (optional)
+#   --log FILE  save when each radar frame arrives here and when the ESP's answer
+#               (THREAT_DETECTED / CLEAR) comes back, in ms on this machine's clock
+#   --pi HOST   also log the offset to the HUD pi's clock every 10 s (runs clock_ping.py,
+#               hud_perf.py on the HUD pi answers on udp 5005)
+ap = argparse.ArgumentParser()
+ap.add_argument("--log", help="csv file for radar frames, ESP decisions and clock offsets")
+ap.add_argument("--pi", help="HUD pi address, for the clock offset")
+args = ap.parse_args()
+
+log_lock = threading.Lock()
+log_file = open(args.log, "w", newline="") if args.log else None
+log_csv = csv.writer(log_file) if log_file else None
+if log_csv:
+    log_csv.writerow(["bridge_ms", "event", "dist_m", "frame", "moving", "approaching",
+                      "pi_offset_ms", "rtt_ms"])
+
+
+def log_row(*row):
+    if log_csv:
+        with log_lock:
+            log_csv.writerow(row)
+            log_file.flush()
+
+
+def read_pi_offsets():
+    """Runs clock_ping.py in its own process and logs each offset it prints."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clock_ping.py")
+    proc = subprocess.Popen([sys.executable, script, args.pi], stdout=subprocess.PIPE, text=True)
+    for line in proc.stdout:
+        parts = line.split()
+        if parts[0] == "none":
+            print("[CLOCK]", line.strip()[5:])
+        else:
+            log_row(parts[0], "OFFSET", "", "", "", "", parts[1], parts[2])
+        if not running:
+            break
+    proc.terminate()
+
+
+# same zone and speed limits as radar.cpp, so "approaching" here means the ESP sees it too
+MAGIC = bytes([0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07])
+MAX_REAR_DIST_M = 5.0
+MAX_LANE_OFFSET_M = 6.0
+MOVING_VEL_MS = 0.3
+APPROACH_VEL_MS = -0.3
+
+
+def log_frame(frame, t):
+    """Logs one radar frame: frame number, moving points, approaching points, closest one."""
+    number = struct.unpack_from("<I", frame, 20)[0]
+    num_tlvs = struct.unpack_from("<I", frame, 32)[0]
+    moving, approaching, closest = 0, 0, None
+    off = 40
+    for _ in range(min(num_tlvs, 64)):
+        if off + 8 > len(frame):
+            break
+        kind, length = struct.unpack_from("<II", frame, off)
+        off += 8
+        if kind == 1:
+            end = min(off + length // 16 * 16, len(frame))
+            for x, y, z, v in struct.iter_unpack("<4f", frame[off:end]):
+                if 0 <= y <= MAX_REAR_DIST_M and abs(x) <= MAX_LANE_OFFSET_M and abs(v) >= MOVING_VEL_MS:
+                    moving += 1
+                    if v < APPROACH_VEL_MS:
+                        approaching += 1
+                        d = (x * x + y * y) ** 0.5
+                        closest = d if closest is None else min(closest, d)
+        off += length
+    log_row(f"{t * 1000:.1f}", "FRAME", f"{closest:.2f}" if closest is not None else "",
+            number, moving, approaching, "", "")
+
+
+class FrameFinder:
+    """Picks whole radar frames out of the forwarded bytes."""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, raw, t):
+        self.buf += raw
+        while True:
+            i = self.buf.find(MAGIC)
+            if i < 0:
+                del self.buf[:-7]   # keep a magic word that got split across reads
+                return
+            del self.buf[:i]
+            if len(self.buf) < 40:
+                return
+            total = struct.unpack_from("<I", self.buf, 12)[0]
+            if total < 40 or total > 8192:
+                del self.buf[:8]
+                continue
+            if len(self.buf) < total:
+                return
+            frame = bytes(self.buf[:total])
+            del self.buf[:total]
+            log_frame(frame, t)
 
 # Every reader thread blocks in read() until bytes arrive (no polling), so the bridge
 # idles near 0% CPU on a Pi Zero. read() returns as soon as data shows up; this timeout
@@ -129,6 +232,7 @@ def forward_esp_commands():
             chunk = ser_esp.read(ser_esp.in_waiting or 1)
             if not chunk:
                 continue
+            t_line = time.time()   # when the end of the line got here
 
             line_buffer.extend(chunk)
 
@@ -147,6 +251,11 @@ def forward_esp_commands():
 
                 if command == "ESP32_READY":
                     esp_config_started.set()
+
+                # the esp prints this right after each frame, when it queues the ble packet
+                if log_csv and command in ("THREAT_DETECTED", "CLEAR"):
+                    dist = line.rsplit(" ", 1)[-1] if command == "THREAT_DETECTED" else ""
+                    log_row(f"{t_line * 1000:.1f}", command, dist, "", "", "", "", "")
 
                 if command in CLI_COMMANDS:
                     print(f"\n[ESP32 -> RADAR CLI] {line}")
@@ -185,6 +294,7 @@ def forward_radar_data():
     """Forward raw binary radar packets to the ESP32."""
     total_bytes = 0
     last_report = time.monotonic()
+    finder = FrameFinder() if log_csv else None
 
     while running:
         try:
@@ -193,8 +303,11 @@ def forward_radar_data():
             # that kept one CPU core at 100%.)
             raw = ser_data.read(ser_data.in_waiting or 1)
             if raw:
+                t = time.time()
                 esp_write(raw)
                 total_bytes += len(raw)
+                if finder:
+                    finder.feed(raw, t)   # after forwarding, so logging adds no delay
 
             now = time.monotonic()
             if now - last_report >= 2.0:
@@ -212,6 +325,8 @@ threads = [
     threading.Thread(target=read_radar_cli, daemon=True),
     threading.Thread(target=forward_radar_data, daemon=True),
 ]
+if args.pi:
+    threads.append(threading.Thread(target=read_pi_offsets, daemon=True))
 
 for thread in threads:
     thread.start()
@@ -241,9 +356,10 @@ except KeyboardInterrupt:
 finally:
     running = False
 
-    for port in (ser_cli, ser_data, ser_esp):
+    for port in (ser_cli, ser_data, ser_esp, log_file):
         try:
-            port.close()
+            if port is not None:
+                port.close()
         except Exception:
             pass
 

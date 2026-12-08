@@ -33,16 +33,20 @@ There are two tests, and the run takes about 1.5 min.
 |---|---|
 | `quiet` | clear packets only |
 | `normal` | threat and clear switching |
+| `dropout` | threats with a short clear gap, the alert should stay up through it |
 | `bursts` | 2-4 packets at once, like one BLE event |
 | `one_frame` | threats that last a single radar frame |
-| `mode2` | normal switching in knob mode 2 |
+| `small_speed` | normal switching with speed info in the small view |
 | `link_drop` | the radar goes quiet mid-alert, then comes back |
+
+The display keeps the alert up for `THREAT_HOLD_S` (1 s) after the threat stops, so it doesn't flicker. "Off" is timed from the end of that hold.
 
 Every packet and frame is logged, and the test fails if:
 - the p95 from packet to frame is over the limit (default 67 ms, two frames at 30 fps)
 - a threat never reaches the screen
 - the alert comes on after a clear packet
-- the alert doesn't clear 0.5 s after the radar goes quiet, or clears before that
+- the alert clears before the hold is over
+- the alert doesn't clear `RADAR_STALE_S + THREAT_HOLD_S` (1.5 s) after the radar goes quiet, or clears before that
 
 These env variables change the settings:
 - `BIKEHUD_LATENCY_SAMPLES`: on/off cycles in the normal phase (default 20)
@@ -74,30 +78,40 @@ The summary ends with an estimate of the total time from a vehicle appearing to 
 
 Run `--synthetic` before and after a change to compare it with the same input every time.
 
-## BLE latency (ESP -> Pi) with the laptop bridge
+## Radar to HUD latency with the Pi Zero W bridge
 
-The ESP prints `THREAT_DETECTED` / `CLEAR` over USB at the moment it sends the BLE packet.
-- `bridge.py --log` saves those lines with the laptop's time in ms.
-- `hud_perf.py` saves when each packet arrives on the Pi, in the Pi's time in ms.
+The Pi Zero W runs `bridge.py`: radar over USB, ESP over UART (Pi GPIO14 TX -> ESP IO26, GPIO15 RX <- ESP IO25, `/dev/serial0` at 921600).
+- `bridge.py --log` saves when each radar frame arrives (with how many points are approaching) and when the ESP's `THREAT_DETECTED` / `CLEAR` answer comes back, in the Zero W's time in ms.
+- `hud_perf.py` on the Zero 2 W saves when each BLE packet arrives and when the alert is drawn, in its own time in ms.
 - `bridge.py --pi` measures the offset between the two clocks every 10 s, with UDP pings to `hud_perf.py` (via `clock_ping.py`).
 - `join_latency.py` lines the logs up.
 
-The laptop and the Pi need to be on the same Wi-Fi.
+Both Pis need to be on the same network (Tailscale works, check `tailscale ping` says direct).
 
 ```bash
-# pi
+# zero 2 w (HUD)
 systemctl --user stop bikehud
-python pi_integration/tests/hud_perf.py
+python pi_integration/tests/hud_perf.py --only approach
 
-# laptop (radar + ESP plugged in)
-python esp_integration/bridge.py --log esp_log.csv --pi <pi address>
+# zero w (bridge), stop the service so the ports are free
+systemctl --user stop radar_bridge
+python3 esp_integration/bridge.py --log bridge_log.csv --pi <zero 2 w address>
+# walk toward the radar a few times, Ctrl+C when hud_perf finishes
 
-# after the run, copy esp_log.csv to the pi, then on the pi:
-python pi_integration/tests/join_latency.py --esp esp_log.csv --pi perf_<time>
+# copy bridge_log.csv to the zero 2 w, then there:
+python pi_integration/tests/join_latency.py --bridge bridge_log.csv --pi perf_<time>
 ```
 
-It prints the BLE, Pi and ESP-to-screen latency for every alert change, and saves `legs.csv` in the perf folder.
+It prints, for every alert change:
+- **esp:** radar frame -> ESP answer (UART both ways + ESP parsing), per frame
+- **filter:** first frame with an approaching target -> ESP alert (the ESP waits ~0.5 s on purpose)
+- **ble:** ESP answer -> HUD Pi gets the packet
+- **hud:** packet -> alert drawn
+- **total:** first approaching frame -> alert on screen
+
+`join_latency.py --bridge bridge_log.csv` alone gives the esp and filter steps without the HUD.
 
 How accurate it is:
 - **Clock offset:** about ±(best round trip / 2), printed at the top.
-- **USB serial:** the laptop sees each ESP line a few ms late, so the BLE numbers read slightly low.
+- **ESP answer:** the Zero W reads it after UART, so ble reads slightly low and esp slightly high.
+- **Not included:** the radar's own time to see the target (up to one 100 ms frame + processing).

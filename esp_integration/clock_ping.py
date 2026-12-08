@@ -1,7 +1,7 @@
 """
-Measures the clock offset between this laptop and the pi (pi clock - laptop clock).
+Measures the clock offset between this machine and the HUD pi (pi clock - this clock).
 Every 10 s it sends 30 udp pings to hud_perf.py on the pi (port 5005), keeps the fastest
-round trip and prints one line: laptop_ms offset_ms rtt_ms
+round trip and prints one line: local_ms offset_ms rtt_ms
 
 bridge.py --pi starts this in its own process so the timing isn't thrown off by the
 bridge's other threads. It can also be run alone:  python clock_ping.py <pi address>

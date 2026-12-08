@@ -8,14 +8,17 @@ scripted radar timeline at 10 Hz:
   normal      threat / clear switching
   bursts      2-4 packets at once, like one BLE event
   one_frame   threats that last a single radar frame
-  mode2       normal switching in knob mode 2
+  small_speed normal switching with speed info in the small view
   link_drop   radar goes quiet mid-alert, then comes back
 
 Every packet and every frame is logged, then checked at the end:
-  - latency: packet that changes the state -> first frame showing it (p95 under the budget)
+  - latency: packet that changes the state -> first frame showing it (p95 under the budget).
+    the alert stays up THREAT_HOLD_S after the last threat packet on purpose, so "off" is
+    timed from the end of that hold (first clear packet + THREAT_HOLD_S)
   - no dropped alerts (a threat that never reached the screen)
   - no false alerts (alert on while the latest packet says clear)
-  - after the radar goes quiet the alert clears RADAR_STALE_S later, not before
+  - no early clears (alert gone before the hold is over)
+  - after the radar goes quiet the alert clears RADAR_STALE_S + THREAT_HOLD_S later
 
 Run from the repo root:
     python -m pytest pi_integration/tests -v -s
@@ -43,7 +46,7 @@ import pygame
 import display
 import main
 from ble_watchdog import BLEWatchdog
-from encoder import HUDAction, HUDMode
+from encoder import HUDAction
 from events import post
 from gps import GPSData
 from phone_packet import NavData
@@ -56,9 +59,15 @@ REAL_DISPLAY = os.environ.get("BIKEHUD_REAL_DISPLAY") == "1"
 
 PERIOD_S = 0.1             # esp sends one packet per radar frame
 JITTER_S = 0.02            # so packets don't line up with the 30 fps frames
-HOLD = (5, 9)              # packets per state in the normal phase
+HOLD = (5, 9)              # threat packets per alert
+CLEAR = (12, 16)           # clear packets between alerts, longer than the threat hold
 STALE_S = display.RADAR_STALE_S
+HOLD_S = display.THREAT_HOLD_S
+# the hold starts once the pi stops seeing a threat: at the first clear packet, or when the
+# last threat packet goes stale. so radar silent -> alert gone after STALE_S + HOLD_S
+QUIET_CLEAR_S = STALE_S + HOLD_S
 MATCH_S = 1.0              # a state change must show up within this
+LOOP_S = 0.04              # one pass of the main loop (30 fps) plus a little
 
 
 def radar_packet(threat, dist=12.0, angle=15.0, speed=6.0):
@@ -123,8 +132,8 @@ class Hud:
             try:
                 assert self.first_flip.wait(15), "HUD never drew a frame"
                 self.wd = BLEWatchdog(self.q)
-                # HUD starts on the debug screen, which has no radar alert. one click to leave it
-                self.knob(HUDMode.MODE0, "click_only")
+                # HUD starts on the debug screen, which has no radar alert. long press to leave it
+                self.knob(HUDAction.LONG_PRESS, "toggle_debug")
                 end = time.monotonic() + 2
                 while display.DISPLAY_DATA["debug"]:
                     assert time.monotonic() < end, "debug screen never closed"
@@ -148,8 +157,8 @@ class Hud:
         if self.error:
             raise self.error
 
-    def knob(self, mode, cmd=None):
-        post(self.q, 4, "encoder", {"mode": mode, "action": HUDAction.SHORT_PRESS, "cmd": cmd})
+    def knob(self, action, cmd="NONE"):
+        post(self.q, 4, "encoder", {"action": action, "cmd": cmd})
 
 
 def start_load(hud):
@@ -220,33 +229,46 @@ def script(radar, hud):
     r.phase = "normal"
     for _ in range(SAMPLES):
         r.hold(True, random.randint(*HOLD))
-        r.hold(False, random.randint(*HOLD))
+        r.hold(False, random.randint(*CLEAR))
+
+    # short dropouts: the alert should stay up through them
+    r.phase = "dropout"
+    for _ in range(max(5, SAMPLES // 2)):
+        r.hold(True, random.randint(*HOLD))
+        r.hold(False, random.randint(1, 5))
+        r.hold(True, random.randint(*HOLD))
+        r.hold(False, random.randint(*CLEAR))
 
     r.phase = "bursts"
     for _ in range(max(5, SAMPLES // 2)):
         r.send(True, extra=random.randint(1, 3))
         r.hold(True, random.randint(*HOLD) - 1)
         r.send(False, extra=random.randint(1, 3))
-        r.hold(False, random.randint(*HOLD) - 1)
+        r.hold(False, random.randint(*CLEAR) - 1)
 
     r.phase = "one_frame"
     for _ in range(max(5, SAMPLES // 2)):
         r.send(True)
-        r.hold(False, random.randint(4, 7))
+        r.hold(False, random.randint(*CLEAR))
 
-    r.phase = "mode2"
-    hud.knob(HUDMode.MODE2)
+    # other layout: speed info, small view
+    r.phase = "small_speed"
+    hud.knob(HUDAction.SCROLL_CW)
+    hud.knob(HUDAction.SCROLL_CW)
+    hud.knob(HUDAction.SHORT_PRESS, "toggle_size")
     for _ in range(max(5, SAMPLES // 2)):
         r.hold(True, random.randint(*HOLD))
-        r.hold(False, random.randint(*HOLD))
-    hud.knob(HUDMode.MODE0)
+        r.hold(False, random.randint(*CLEAR))
+    hud.knob(HUDAction.SCROLL_CCW)
+    hud.knob(HUDAction.SCROLL_CCW)
+    hud.knob(HUDAction.SHORT_PRESS, "toggle_size")
 
     r.phase = "link_drop"
     for _ in range(5):
         r.hold(True, 5)
-        r.quiet(STALE_S + 0.5)          # radar silent mid-alert
+        r.quiet(QUIET_CLEAR_S + 0.5)    # radar silent mid-alert
         r.hold(True, 4)                 # comes back still seeing the car
-        r.hold(False, 5)
+        r.hold(False, random.randint(*CLEAR))
     time.sleep(0.3)
 
 
@@ -259,8 +281,11 @@ def visible_at(flips, t):
     return state
 
 
-def first_flip(flips, t0, visible, until=None):
-    end = t0 + MATCH_S if until is None else min(t0 + MATCH_S, until)
+def first_flip(flips, t0, visible, until=None, start=None):
+    """First frame after t0 with the alert in that state. Searches MATCH_S from start (default t0)."""
+    end = (start or t0) + MATCH_S
+    if until is not None:
+        end = min(end, until)
     for ft, v in flips:
         if ft > end:
             return None
@@ -279,21 +304,35 @@ def analyze(packets, flips):
         gap = t - prev[0] if prev else 0
         if prev and prev[1] and gap > STALE_S:
             # radar went quiet while showing an alert
-            f = first_flip(flips, prev[0], False)
+            f = first_flip(flips, prev[0], False, start=prev[0] + QUIET_CLEAR_S - 0.5)
             if f is None:
                 problems.append(f"{phase}: alert stayed on after the radar went quiet at {prev[0]:.2f}")
             else:
                 clears.append((f - prev[0]) * 1000)
+        elif prev and prev[1] and not threat:
+            # threat -> clear: the alert should stay up until the hold runs out, then go
+            # (the hold timer starts on the last loop that saw the threat, up to one loop before t)
+            due = t + HOLD_S
+            nxt = next((p[0] for p in packets[i + 1:] if p[1]), None)
+            f = first_flip(flips, t, False, until=nxt, start=due)
+            if f is not None and f < due - LOOP_S:
+                problems.append(f"{phase}: alert cleared {(due - f) * 1000:.0f} ms before the hold ended")
+            elif nxt is None or nxt > due + 0.05:
+                if f is None:
+                    problems.append(f"{phase}: alert never cleared (last threat at {prev[0]:.2f})")
+                else:
+                    lat.setdefault((phase, "off"), []).append(max(0.0, f - due) * 1000)
+            prev = (t, threat, phase)
+            continue
         changed = prev is None or threat != prev[1] or gap > STALE_S
-        if changed and visible_at(flips, t) != threat:
+        if threat and changed and visible_at(flips, t) != threat:
             # has to show before the next packet that changes the state again
             nxt = next((p[0] for p in packets[i + 1:] if p[1] != threat), None)
             f = first_flip(flips, t, threat, until=nxt + 0.05 if nxt else None)
             if f is None:
-                what = "threat never shown" if threat else "alert never cleared"
-                problems.append(f"{phase}: {what} (packet at {t:.2f})")
+                problems.append(f"{phase}: threat never shown (packet at {t:.2f})")
             else:
-                lat.setdefault((phase, "on" if threat else "off"), []).append((f - t) * 1000)
+                lat.setdefault((phase, "on"), []).append((f - t) * 1000)
         prev = (t, threat, phase)
 
     # false alert: the alert turns on while the latest packet (older than one frame) says clear
@@ -339,7 +378,7 @@ def test_radar_latency(monkeypatch, capsys):
                      f"p95 {p95(every):5.1f}  max {max(every):5.1f} ms")
     if clears:
         lines.append(f"  radar quiet -> alert gone: {min(clears):.0f}-{max(clears):.0f} ms "
-                     f"(should be {STALE_S * 1000:.0f} + up to one frame)")
+                     f"(should be {QUIET_CLEAR_S * 1000:.0f} + up to one frame)")
     for p in problems:
         lines.append(f"  PROBLEM {p}")
     with capsys.disabled():
@@ -354,4 +393,4 @@ def test_radar_latency(monkeypatch, capsys):
     assert every, "no latency samples"
     assert p95(every) <= BUDGET_MS, f"p95 {p95(every):.1f} ms is over the {BUDGET_MS:.0f} ms budget"
     for ms in clears:
-        assert STALE_S * 1000 - 5 <= ms <= STALE_S * 1000 + BUDGET_MS, f"alert took {ms:.0f} ms to clear"
+        assert QUIET_CLEAR_S * 1000 - 5 <= ms <= QUIET_CLEAR_S * 1000 + BUDGET_MS, f"alert took {ms:.0f} ms to clear"
