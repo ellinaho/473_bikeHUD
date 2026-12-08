@@ -15,7 +15,8 @@ Also printed, not part of latency:
   detect    first approaching frame -> THREAT_DETECTED. the esp's approach filter waits ~0.5 s on purpose
 
 The two pis have different clocks. bridge.py --pi measures the offset between them
-every 10 s, and this script uses the closest measurement for each event.
+every 10 s, and this script draws a straight line between measurements for each event.
+Bluetooth is also timed for every threat packet, matched by its distance value.
 
 Usage:
   python pi_integration/tests/join_latency.py --bridge bridge_log.csv --pi perf_20261206_120000
@@ -34,7 +35,6 @@ MATCH_MS = 1000     # a step longer than this is treated as no match
 EARLY_MS = 20       # allow the HUD packet to look slightly "before" the esp line (clock error)
 FRAME_MS = 300      # an esp answer more than this after the last frame isn't for that frame
 GAP_FRAMES = 5      # same as radar.cpp: frames without a target before a track is dropped
-PACKET_MS = 150     # an esp answer must reach the HUD pi within this to count as the same packet
 PERCENTILES = (50, 90, 95, 99)
 
 
@@ -97,7 +97,8 @@ def main():
             elif r["event"] == "FRAME":
                 frames.append((t, int(r["approaching"])))
             else:
-                esp.append((t, r["event"] == "THREAT_DETECTED"))
+                threat = r["event"] == "THREAT_DETECTED"
+                esp.append((t, threat, float(r["dist_m"]) if threat and r["dist_m"] else None))
     frames.sort()
     esp.sort()
     frame_times = [f[0] for f in frames]
@@ -106,15 +107,20 @@ def main():
 
     # esp: each answer vs the frame just before it
     esp_ms = []
-    for t, _ in esp:
+    for t, _, _ in esp:
         i = bisect.bisect_right(frame_times, t) - 1
         if i >= 0 and t - frame_times[i] <= FRAME_MS:
             esp_ms.append(t - frame_times[i])
 
     def to_pi(ms):
+        # straight line between the two offset measurements around this time (clocks drift slowly)
         i = bisect.bisect_left(off_times, ms)
-        near = min((j for j in (i - 1, i) if 0 <= j < len(offsets)), key=lambda j: abs(off_times[j] - ms))
-        return ms + offsets[near][1]
+        if i == 0:
+            return ms + offsets[0][1]
+        if i == len(offsets):
+            return ms + offsets[-1][1]
+        (ta, oa, _), (tb, ob, _) = offsets[i - 1], offsets[i]
+        return ms + oa + (ob - oa) * (ms - ta) / (tb - ta)
 
     rx_all, rx_changes, screen, ble_every = [], [], [], []
     if args.pi:
@@ -122,26 +128,34 @@ def main():
             raise SystemExit("no clock offsets in the bridge log, run bridge.py with --pi <HUD pi address>")
         off_times = [o[0] for o in offsets]
         with open(os.path.join(args.pi, "radar.csv")) as f:
-            rx_all = sorted((float(r["pi_ms"]), r["threat"] == "1") for r in csv.DictReader(f))
+            rx_rows = list(csv.DictReader(f))
+        rx_all = sorted((float(r["pi_ms"]), r["threat"] == "1") for r in rx_rows)
         rx_changes = changes(rx_all)
-        # ble for every packet: each esp answer, in order, to the next packet the HUD got with the same state
-        j = 0
-        for t, state in esp:
-            t_pi = to_pi(t)
-            while j < len(rx_all) and rx_all[j][0] < t_pi - EARLY_MS:
-                j += 1
-            k = j
-            while k < len(rx_all) and rx_all[k][0] - t_pi <= PACKET_MS and rx_all[k][1] != state:
-                k += 1
-            if k < len(rx_all) and rx_all[k][0] - t_pi <= PACKET_MS:
-                ble_every.append(round(rx_all[k][0] - t_pi, 1))
-                j = k + 1
+        # ble for every threat packet: the distance changes every frame, so it ties each packet
+        # the HUD got to the esp line that sent it. clear packets all look the same, so they're skipped
+        if rx_rows and "dist_m" in rx_rows[0]:
+            rx_threat = sorted((float(r["pi_ms"]), float(r["dist_m"])) for r in rx_rows if r["threat"] == "1")
+            j = 0
+            for t, state, dist in esp:
+                if not state or dist is None:
+                    continue
+                t_pi = to_pi(t)
+                while j < len(rx_threat) and rx_threat[j][0] < t_pi - EARLY_MS:
+                    j += 1
+                k = j
+                while k < len(rx_threat) and rx_threat[k][0] - t_pi <= MATCH_MS:
+                    if abs(rx_threat[k][1] - dist) < 0.011:
+                        ble_every.append(round(rx_threat[k][0] - t_pi, 1))
+                        j = k + 1
+                        break
+                    k += 1
         with open(os.path.join(args.pi, "alerts.csv")) as f:
             screen = sorted((float(r["pi_ms"]), r["kind"] == "on") for r in csv.DictReader(f)
                             if r["kind"] in ("on", "off"))
 
     rows, lost = [], 0
-    for t, state in changes(esp)[1:]:   # the first row is the starting state, not a change
+    rx_window = (rx_all[0][0], rx_all[-1][0]) if rx_all else None
+    for t, state in changes([(e[0], e[1]) for e in esp])[1:]:   # the first row is the starting state
         start = approach_start(frames, frame_times, t) if state else None
         detect = round(t - start, 1) if start is not None else ""
         i = bisect.bisect_right(frame_times, t) - 1
@@ -150,6 +164,8 @@ def main():
         ble = hud = total = ""
         if args.pi:
             esp_pi = to_pi(t)
+            if not rx_window or not rx_window[0] <= esp_pi <= rx_window[1]:
+                continue   # the HUD test wasn't running yet / anymore
             rx = first_after(rx_changes, esp_pi, state, EARLY_MS)
             if rx is None:
                 lost += 1
@@ -200,12 +216,14 @@ def main():
         print(f"  ble        esp -> HUD pi           {fmt(col(off, 4))}")
         print(f"  hud        HUD pi -> gone          {fmt(col(off, 5))}  (includes the HUD's 1 s hold)")
     if args.pi:
-        print(f"\nevery packet: {len(ble_every)} of {len(esp)} esp answers matched on the HUD pi")
+        n_threat = sum(1 for e in esp if e[1])
+        print(f"\nevery threat packet: {len(ble_every)} of {n_threat} matched on the HUD pi"
+              + ("" if ble_every else " (needs dist_m in radar.csv, from the new hud_perf.py)"))
         print(f"  ble        esp -> HUD pi           {fmt(ble_every)}")
 
     # percentiles of each step, for charts
     metrics = [("esp: frame -> esp answer (every frame)", esp_ms),
-               ("ble: esp -> HUD pi (every packet)", ble_every),
+               ("ble: esp -> HUD pi (every threat packet)", ble_every),
                ("esp: frame -> esp alert", col(on, 3)),
                ("ble: esp alert -> HUD pi", col(on, 4)),
                ("hud: HUD pi -> alert drawn", col(on, 5)),

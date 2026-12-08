@@ -18,13 +18,20 @@ PORT = 5005
 def main(host):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(0.2)
+    seq = 0
     while True:
         best = None
         for _ in range(30):
+            seq += 1
+            ask = struct.pack("<I", seq)
             try:
                 t0 = time.time()
-                sock.sendto(b"t", (host, PORT))
-                data, _ = sock.recvfrom(16)
+                sock.sendto(ask, (host, PORT))
+                # the pi echoes the number back. skip late replies to older pings
+                while True:
+                    data, _ = sock.recvfrom(16)
+                    if data[8:12] == ask:
+                        break
                 t1 = time.time()
             except OSError:
                 continue

@@ -117,7 +117,7 @@ class Perf:
         self.first_flip = threading.Event()
         self.stop = threading.Event()
         self.radar = []            # (t, threat, scenario)
-        self.radar_rx = []         # (pi_ms, threat, scenario), stamped when the ble packet arrives
+        self.radar_rx = []         # (pi_ms, threat, dist_m, scenario), stamped when the ble packet arrives
         self.flip_ms = None
         self.flips = []            # (t, alert visible, scenario), only when it changes
         self.alerts = []           # (scenario, kind, latency_ms, pi_ms of the frame)
@@ -166,7 +166,9 @@ class Perf:
 
         def on_radar(wd, sender, data):
             if len(data) >= 13:
-                perf.radar_rx.append((round(time.time() * 1000, 1), int(data[12] != 0), perf.scenario))
+                # dist lets join_latency.py match each threat packet to the esp line that sent it
+                dist = round(struct.unpack_from("<f", data, 0)[0], 2)
+                perf.radar_rx.append((round(time.time() * 1000, 1), int(data[12] != 0), dist, perf.scenario))
             real_on_radar(wd, sender, data)
         mp(ble_watchdog.BLEWatchdog, "on_radar", on_radar)
 
@@ -351,7 +353,7 @@ class Perf:
                 w.writerow(header)
                 w.writerows(rows)
         write("alerts.csv", ["scenario", "kind", "latency_ms", "pi_ms"], self.alerts)
-        write("radar.csv", ["pi_ms", "threat", "scenario"], self.radar_rx)
+        write("radar.csv", ["pi_ms", "threat", "dist_m", "scenario"], self.radar_rx)
         write("gps.csv", ["scenario", "pi_ms", "to_screen_ms", "drawn", "fix_age_ms", "speed_kph"], self.gps)
         write("nav.csv", ["scenario", "pi_ms", "poll_wait_ms", "to_screen_ms", "drawn", "turn", "dist_m"], self.nav)
         if self.system:
@@ -505,8 +507,8 @@ def clock_server():
         print(f"[PERF] clock server off: {e}", flush=True)
         return
     while True:
-        _, addr = sock.recvfrom(16)
-        sock.sendto(struct.pack("<d", time.time()), addr)
+        ask, addr = sock.recvfrom(16)
+        sock.sendto(struct.pack("<d", time.time()) + ask[:4], addr)   # echo the ping number
 
 
 def drive(perf, scenarios, prompt):
