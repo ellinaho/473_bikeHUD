@@ -1,47 +1,44 @@
 #include "radar.h"
 #include <string.h>
 #include <math.h>
+#include <algorithm>
 
 // ==============================================================================
-// 473_bikeHUD HARDWARE TOGGLE
-// Leave this uncommented while testing with the Python script on the laptop.
-// COMMENT THIS OUT WHEN THE PCB ARRIVES AND THE RADAR IS WIRED TO THE ESP32!
-#define USE_USB_BRIDGE
+// 473_bikeHUD HARDWARE TOGGLES
+// USE_BRIDGE: the radar is plugged into a computer (Pi Zero W or laptop) over USB,
+//   and bridge.py on that computer relays it to the ESP32: radar frames go to the ESP,
+//   and the ESP's config commands go back to the radar.
+//   Comment it out only if the radar is wired straight to the ESP32's UART pins.
+// BRIDGE_OVER_PI_UART: the bridge computer is the Pi Zero W, wired to the ESP32's
+//   UART on J2 (IO26 = ESP RX <- Pi TX, IO25 = ESP TX -> Pi RX, GND to GND).
+//   Comment it out to bridge from a laptop over the ESP32's USB cable instead.
+#define USE_BRIDGE
+#define BRIDGE_OVER_PI_UART
 // ==============================================================================
 
-// ==============================================================================
-// MODE TOGGLE
-//   BENCH_MODE defined   -> desk testing with a hand-held object (bottle/iPad)
-//   BENCH_MODE commented -> real bike: rear-facing, detects cars approaching
-//
-// Why two configs: the old config could only measure speeds up to ~±1 m/s.
-// Anything faster "wraps around" (aliases), e.g. an iPad pushed toward the radar
-// at 1.5 m/s gets reported as +0.4 m/s (moving AWAY) and was filtered out.
-// That config can never see a car (5-20 m/s). The BIKE config goes to ~±25 m/s
-// but its speed steps are ~1.5 m/s, so slow hand motion reads as 0 there.
-#define BENCH_MODE
-// ==============================================================================
+#define BRIDGE_BAUD   921600   // must match ESP_BAUD in bridge.py
+#define PI_UART_RX    26       // J2 pin 8, from Pi GPIO14 (TX)
+#define PI_UART_TX    25       // J2 pin 7, to Pi GPIO15 (RX)
 
-// Uncomment RADAR_DEBUG to ALSO print every frame + raw points (x, y, v) on top of
-// the normal CLEAR / THREAT_DETECTED lines. Useful when nothing is being detected.
-// #define RADAR_DEBUG
+#ifdef BRIDGE_OVER_PI_UART
+#define BRIDGE Serial2         // hardware UART2 on IO26/IO25; USB Serial stays free for debug logs
+#else
+#define BRIDGE Serial          // USB serial to the laptop
+#endif
 
 // --- ESP32 Hardware Pins (Used only when PCB arrives) ---
-#define RADAR_CLI_RX  16
-#define RADAR_CLI_TX  17
-#define RADAR_DATA_RX 19
-#define RADAR_DATA_TX 18
+#define RADAR_CLI_RX  16  
+#define RADAR_CLI_TX  17  
+#define RADAR_DATA_RX 19  
+#define RADAR_DATA_TX 18  
 #define LED_PIN       2
 
-#ifdef BENCH_MODE
-// ---- BENCH: original TI demo profile. ~4 cm range res, max speed ~±1 m/s ----
 static const char* RADAR_CONFIG_COMMANDS[] = {
     "sensorStop", "flushCfg", "dfeDataOutputMode 1", "channelCfg 15 7 0",
     "adcCfg 2 1", "adcbufCfg -1 0 1 1 1",
     "profileCfg 0 60 359 7 57.14 0 0 70 1 256 5209 0 0 158",
     "chirpCfg 0 0 0 0 0 0 0 1", "chirpCfg 1 1 0 0 0 0 0 2", "chirpCfg 2 2 0 0 0 0 0 4",
-    "frameCfg 0 2 16 0 100 1 0", "lowPower 0 0",
-    "guiMonitor -1 1 0 0 0 0 0",   // points only (was also sending a 512 B range profile + stats every frame)
+    "frameCfg 0 2 32 0 200 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
     "cfarCfg -1 0 2 8 4 3 0 10 1", "cfarCfg -1 1 0 4 2 3 1 10 1",
     "multiObjBeamForming -1 1 0.5", "clutterRemoval -1 0",
     "calibDcRangeSig -1 0 -5 8 256", "extendedMaxVelocity -1 0",
@@ -53,30 +50,6 @@ static const char* RADAR_CONFIG_COMMANDS[] = {
     "cfarFovCfg -1 0 0 8.92", "cfarFovCfg -1 1 -1 1.00",
     "calibData 0 0 0", "sensorStart"
 };
-#else
-// ---- BIKE: from initial_interfaces/radarConfig.h (2 TX, ~37 m, ~±24.8 m/s, 20 Hz)
-// plus the monitor/calib lines the SDK 3.x demo wants before sensorStart
-// (CQ monitor slice counts scaled for 64 ADC samples).
-// !! Load this in TI mmWave Demo Visualizer once to confirm every line says "Done".
-static const char* RADAR_CONFIG_COMMANDS[] = {
-    "sensorStop", "flushCfg", "dfeDataOutputMode 1", "channelCfg 15 5 0",
-    "adcCfg 2 1", "adcbufCfg -1 0 1 1 1",
-    "profileCfg 0 60.25 5 6 20 0 0 20 1 64 5000 0 0 30",
-    "chirpCfg 0 0 0 0 0 0 0 1", "chirpCfg 1 1 0 0 0 0 0 4",
-    "frameCfg 0 1 32 0 50 1 0", "lowPower 0 0",
-    "guiMonitor -1 1 0 0 0 0 0",
-    "cfarCfg -1 0 2 8 4 3 0 15 1", "cfarCfg -1 1 0 4 2 3 1 12 1",
-    "multiObjBeamForming -1 1 0.5", "clutterRemoval -1 1",
-    "calibDcRangeSig -1 0 -5 8 256", "extendedMaxVelocity -1 0",
-    "lvdsStreamCfg -1 0 0 0",
-    "compRangeBiasAndRxChanPhase 0.0 1 0 -1 0 1 0 -1 0 1 0 -1 0 1 0 -1 0 1 0 -1 0 1 0 -1 0",
-    "measureRangeBiasAndRxChanPhase 0 1.5 0.2",
-    "CQRxSatMonitor 0 3 5 31 0", "CQSigImgMonitor 0 31 4",
-    "analogMonitor 0 0", "aoaFovCfg -1 -60 60 -60 60",
-    "cfarFovCfg -1 0 0.5 30.0", "cfarFovCfg -1 1 -24.0 24.0",
-    "calibData 0 0 0", "sensorStart"
-};
-#endif
 
 static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof(RADAR_CONFIG_COMMANDS[0]);
 
@@ -85,20 +58,54 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define MAX_PACKET_SIZE 8192
 #define TLV_TYPE_POINT_CLOUD 1
 
-// --- detection parameters ---
-// TI convention: y = distance straight out from the radar, NEGATIVE velocity = coming closer.
-#ifdef BENCH_MODE
-  #define MIN_REAR_DIST_M    0.10f   // skip junk right at the antenna
-  #define MAX_REAR_DIST_M    8.0f
-  #define MAX_LANE_OFFSET_M  3.0f
-  #define MIN_MOVING_SPEED   0.10f   // |v| >= this = "moving". Either sign counts,
-                                     // because fast hand motion aliases to the wrong sign.
-#else
-  #define MIN_REAR_DIST_M    0.5f
-  #define MAX_REAR_DIST_M    30.0f
-  #define MAX_LANE_OFFSET_M  3.5f    // ignore stuff off the side of the road
-  #define MIN_APPROACH_VEL_MS -0.8f  // ~3 km/h closing; ignores parked cars / receding
-#endif
+// --- detection parameters --- 
+// changed to workbench testing 
+#define MIN_REAR_DIST_M    0.00f
+#define MAX_REAR_DIST_M    5.0f
+#define MAX_LANE_OFFSET_M  6.0f
+#define MIN_APPROACH_VEL_MS -0.3f   // cluster average velocity below this = approaching
+
+// --- approach filter: only alert on a person/target that keeps closing in ("simulated car") ---
+// The radar runs at 5 Hz (frameCfg ... 200 ms), so 1 frame = 200 ms. (Was 10 Hz; halving the
+// frame rate halves the chirps and processing per second, so the radar board runs cooler.)
+// A single radar point is unreliable for direction: when someone walks AWAY, their swinging
+// arms/legs still produce some points moving toward the radar, and the closest point hops
+// between body parts. So each frame we group all the moving points around the target into
+// one cluster and use the cluster's AVERAGE distance and AVERAGE velocity instead.
+// Radar on the move (carried by a runner / on the bike): everything static now shows a Doppler
+// velocity too, because the radar itself is moving away from it. Each frame we estimate that
+// "background" speed from the point cloud (most points are ground/walls/trees) and only treat
+// points as moving if they move DIFFERENTLY from the background. Standing still, the
+// background speed is ~0, so this behaves exactly like the stationary workbench setup.
+// Threat decisions still use each point's RELATIVE velocity (what the radar measures), so a
+// chaser only counts if they are closing in on the radar, not just running too.
+// [TUNE] MOVING_VEL_MS:   points within this of the background's speed are static and ignored.
+// [TUNE] MIN_BG_POINTS:   fewer usable points than this -> assume the radar is standing still.
+// [TUNE] CLUSTER_GATE_M:  moving points within this distance of the target belong to it (one person).
+// [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (3 = 0.6 s).
+// [TUNE] MIN_APPROACH_HITS: of those frames, how many must have the cluster moving toward the radar.
+// [TUNE] MIN_CLOSED_M:    smoothed distance must have dropped at least this much since tracking began.
+// [TUNE] MIN_AVG_SPEED_MS: average closing speed over the track.
+// [TUNE] AWAY_VEL_MS:     cluster average velocity above this = moving away; AWAY_FRAMES of those resets.
+// [TUNE] MAX_BACKOFF_M:   if the target gets this much farther than its closest point, the track resets.
+// [TUNE] GAP_FRAMES:      frames with no moving target tolerated mid-track.
+// [TUNE] CLEAR_FRAMES:    once alerting, keep the alert through this many missing frames.
+// [TUNE] SMOOTH_ALPHA:    EMA weight for new distance samples (lower = smoother, laggier).
+#define MOVING_VEL_MS     0.3f
+#define MIN_BG_POINTS     5
+#define CLUSTER_GATE_M    0.8f
+#define APPROACH_FRAMES   3
+#define MIN_APPROACH_HITS 3
+#define MIN_CLOSED_M      0.5f
+#define MIN_AVG_SPEED_MS  0.3f
+#define AWAY_VEL_MS       0.1f
+#define AWAY_FRAMES       2
+#define MAX_BACKOFF_M     0.3f
+#define GAP_FRAMES        3
+#define CLEAR_FRAMES      3
+#define SMOOTH_ALPHA      0.5f
+#define FRAME_PERIOD_S    0.2f   // must match the frame period in frameCfg above
+#define MAX_POINTS        256
 
 static const uint8_t MAGIC_WORD[8] = {0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07};
 
@@ -132,44 +139,147 @@ static size_t expectedPacketLength = 0;
 static uint8_t syncBuffer[8] = {0};
 static bool collectingPacket = false;
 
-// --- diagnostics ---
-static uint32_t statBytes = 0;
-static uint32_t statFrames = 0;
-static uint32_t statBadPackets = 0;
-static uint32_t lastStatMs = 0;
-static uint32_t lastConfigMs = 0;
+// One frame's target: the cluster of moving points around the person.
+struct Cluster {
+    bool  found;
+    float dist;      // average distance of the cluster's points (m)
+    float vel;       // average radial velocity (m/s, negative = toward the radar)
+    float angleDeg;  // angle of the cluster's average position
+};
 
-// If no valid frame has arrived this long after sending the config, send it again.
-// Covers the case where the bridge started late and missed the first commands
-// (e.g. dfeDataOutputMode) -> profileCfg/chirpCfg/frameCfg fail -> sensorStart Error -1.
-#define CONFIG_RETRY_MS 10000
+// approach tracker state (persists between frames)
+static bool     tracking = false;     // following a target
+static bool     confirmed = false;    // currently reporting a threat
+static uint16_t trackFrames = 0;      // frames since the track started (incl. gaps)
+static uint16_t approachHits = 0;     // frames on this track where the cluster was approaching
+static uint8_t  missStreak = 0;       // consecutive frames with no target
+static uint8_t  awayStreak = 0;       // consecutive frames with the cluster moving away
+static float    smoothDist = 0.0f;    // EMA of the target's distance
+static float    startDist = 0.0f;     // smoothed distance when the track started
+static float    minDist = 0.0f;       // closest smoothed distance seen on this track
+static VehicleThreat lastGood = {999.0f, 0.0f, 0.0f, false};
+
+static void resetTrack() {
+    tracking = false;
+    confirmed = false;
+    trackFrames = 0;
+    approachHits = 0;
+    missStreak = 0;
+    awayStreak = 0;
+}
+
+static void startTrack(const Cluster& c) {
+    resetTrack();
+    tracking = true;
+    trackFrames = 1;
+    approachHits = (c.vel < MIN_APPROACH_VEL_MS) ? 1 : 0;
+    smoothDist = startDist = minDist = c.dist;
+}
+
+// Takes this frame's target cluster, returns what should actually be reported.
+static VehicleThreat confirmThreat(const Cluster& c) {
+    VehicleThreat none = {999.0f, 0.0f, 0.0f, false};
+
+    if (!c.found) {
+        if (!tracking) return none;
+        missStreak++;
+        trackFrames++;
+        if (confirmed) {
+            if (missStreak < CLEAR_FRAMES) return lastGood;   // ride through short dropouts
+            resetTrack();
+            return none;
+        }
+        if (missStreak > GAP_FRAMES) resetTrack();            // stopped moving: forget it
+        return none;
+    }
+
+    if (!tracking || fabsf(c.dist - smoothDist) > CLUSTER_GATE_M * (missStreak + 1)) {
+        // nothing tracked yet, or a different object: start over (drops any alert)
+        startTrack(c);
+        return none;
+    }
+
+    missStreak = 0;
+    trackFrames++;
+    smoothDist += SMOOTH_ALPHA * (c.dist - smoothDist);
+    if (smoothDist < minDist) minDist = smoothDist;
+    if (c.vel < MIN_APPROACH_VEL_MS) approachHits++;
+    awayStreak = (c.vel > AWAY_VEL_MS) ? awayStreak + 1 : 0;
+
+    // walking away (by velocity or by distance) -> not an approach: start over
+    if (awayStreak >= AWAY_FRAMES || smoothDist > minDist + MAX_BACKOFF_M) {
+        startTrack(c);
+        return none;
+    }
+
+    float closed = startDist - smoothDist;
+    float avgSpeed = closed / (trackFrames * FRAME_PERIOD_S);
+    if (!confirmed && trackFrames >= APPROACH_FRAMES && approachHits >= MIN_APPROACH_HITS &&
+        closed >= MIN_CLOSED_M && avgSpeed >= MIN_AVG_SPEED_MS) {
+        confirmed = true;
+    }
+    if (!confirmed) return none;
+
+    lastGood.distance_m = smoothDist;
+    lastGood.approach_angle_deg = c.angleDeg;
+    lastGood.closing_speed_mps = (c.vel < 0.0f) ? -c.vel : 0.0f;
+    lastGood.isValid = true;
+    return lastGood;
+}
 
 // ---------------------------------------------------------
 // CONFIGURATION SENDER
 // ---------------------------------------------------------
 void sendRadarConfiguration() {
-#ifdef USE_USB_BRIDGE
-    // The Python bridge forwards these lines to the radar CLI.
-    // Watch its console: every command should get a "[RADAR CLI] ... Done".
-    // If you see "Error" on any line (esp. sensorStart), the radar is NOT running.
-    Serial.println("ESP32_READY");
+#ifdef USE_BRIDGE
+    // Uses the Python script to bounce commands to the radar
+    BRIDGE.println("ESP32_READY");
     for (size_t i = 0; i < NUM_CONFIG_COMMANDS; i++) {
-        Serial.println(RADAR_CONFIG_COMMANDS[i]);
+        BRIDGE.println(RADAR_CONFIG_COMMANDS[i]);
         delay(200);
     }
-    Serial.println("CONFIG_SENT");
-    lastConfigMs = millis();
+    BRIDGE.println("CONFIG_SENT");
 #else
+    // Sends commands directly to the physical radar via hardware TX/RX pins
     Serial.println("[RADAR] Sending config to physical CLI port...");
     for (size_t i = 0; i < NUM_CONFIG_COMMANDS; i++) {
         Serial1.println(RADAR_CONFIG_COMMANDS[i]);
         delay(200);
-        while (Serial1.available()) Serial.write(Serial1.read());   // show Done/Error
     }
     Serial.println("[RADAR] Config sent.");
-    lastConfigMs = millis();
 #endif
 }
+
+#ifdef USE_BRIDGE
+// ---------------------------------------------------------
+// CONFIG REQUEST FROM BRIDGE
+// bridge.py sends this token when it starts, so the ESP re-sends the radar
+// config without a manual reset. The token's first char ('S') appears nowhere
+// else in it, so the simple matcher below never misses a match.
+// ---------------------------------------------------------
+static const char CFG_REQUEST_TOKEN[] = "SEND_RADAR_CFG";
+static const size_t CFG_REQUEST_LEN = sizeof(CFG_REQUEST_TOKEN) - 1;
+static size_t cfgRequestMatch = 0;
+
+static bool isConfigRequest(uint8_t b) {
+    if (b == (uint8_t)CFG_REQUEST_TOKEN[cfgRequestMatch]) {
+        if (++cfgRequestMatch == CFG_REQUEST_LEN) {
+            cfgRequestMatch = 0;
+            return true;
+        }
+    } else {
+        cfgRequestMatch = (b == (uint8_t)CFG_REQUEST_TOKEN[0]) ? 1 : 0;
+    }
+    return false;
+}
+
+// Drop whatever arrived while we were busy sending config (e.g. a duplicate
+// request from the bridge), so it doesn't trigger a second config send.
+static void drainSerialInput() {
+    while (BRIDGE.available() > 0) BRIDGE.read();
+    cfgRequestMatch = 0;
+}
+#endif
 
 // ---------------------------------------------------------
 // HARDWARE INITIALIZATION
@@ -178,58 +288,56 @@ void setupRadarHardware() {
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
 
-#ifdef USE_USB_BRIDGE
-    // NOTE: Serial.setRxBufferSize() used to be here, but it does NOTHING after
-    // Serial.begin() has run. It now lives in esp_main.c, right before begin().
+#ifdef USE_BRIDGE
+#ifdef BRIDGE_OVER_PI_UART
+    // UART link to the Pi Zero W. setRxBufferSize() must come before begin().
+    BRIDGE.setRxBufferSize(16384);
+    BRIDGE.begin(BRIDGE_BAUD, SERIAL_8N1, PI_UART_RX, PI_UART_TX);
+#else
+    // USB serial to the laptop: opened at 921600 with a 16 KB RX buffer in esp_main.c
+#endif
     delay(3000);
 #else
+    // Initialize the two physical UART ports for the PCB
     Serial1.begin(115200, SERIAL_8N1, RADAR_CLI_RX, RADAR_CLI_TX);
-    Serial2.setRxBufferSize(16384);   // fine here: before begin()
+    Serial2.setRxBufferSize(16384);
     Serial2.begin(921600, SERIAL_8N1, RADAR_DATA_RX, RADAR_DATA_TX);
     delay(3000);
 #endif
 
     sendRadarConfiguration();
-}
 
-static bool isThreat(const DetectedObject& obj) {
-    if (obj.y < MIN_REAR_DIST_M || obj.y > MAX_REAR_DIST_M) return false;
-    if (fabsf(obj.x) > MAX_LANE_OFFSET_M) return false;
-#ifdef BENCH_MODE
-    return fabsf(obj.velocity) >= MIN_MOVING_SPEED;
-#else
-    return obj.velocity <= MIN_APPROACH_VEL_MS;
+#ifdef USE_BRIDGE
+    drainSerialInput();
 #endif
 }
 
 // ---------------------------------------------------------
-// PACKET PARSING
+// PACKET PARSING (Identical for both modes)
 // ---------------------------------------------------------
 void processRadarPacket(const uint8_t* data, size_t length) {
-    if (length < HEADER_SIZE) { statBadPackets++; return; }
+    if (length < HEADER_SIZE) return;
 
     MMWaveFrameHeader header;
     memcpy(&header, data, sizeof(header));
 
-    if (header.totalPacketLen != length || header.numTLVs > 64) { statBadPackets++; return; }
-    statFrames++;
-
-#ifdef RADAR_DEBUG
-    Serial.printf("[FRAME] #%lu pts=%lu\n",
-                  (unsigned long)header.frameNumber, (unsigned long)header.numDetectedObj);
-#endif
+    if (header.totalPacketLen != length || header.numTLVs > 64) return;
 
     size_t offset = HEADER_SIZE;
-    VehicleThreat primaryThreat = {999.0f, 0.0f, 0.0f, false};
+    // Collect every point in the detection zone (static ones too: they tell us how fast
+    // the radar itself is moving).
+    static float px[MAX_POINTS], py[MAX_POINTS], pd[MAX_POINTS], pv[MAX_POINTS];
+    static float bgRatio[MAX_POINTS];
+    uint32_t n = 0;
 
     for (uint32_t t = 0; t < header.numTLVs; t++) {
-        if (offset + TLV_HEADER_SIZE > length) break;
+        if (offset + TLV_HEADER_SIZE > length) return;
 
         TLVHeader tlv;
         memcpy(&tlv, data + offset, sizeof(tlv));
         offset += TLV_HEADER_SIZE;
 
-        if (tlv.length > length - offset) break;
+        if (tlv.length > length - offset) return;
 
         if (tlv.type == TLV_TYPE_POINT_CLOUD) {
             uint32_t objectCount = tlv.length / sizeof(DetectedObject);
@@ -238,35 +346,95 @@ void processRadarPacket(const uint8_t* data, size_t length) {
                 DetectedObject obj;
                 memcpy(&obj, data + offset + i * sizeof(DetectedObject), sizeof(DetectedObject));
 
-#ifdef RADAR_DEBUG
-                if (i < 8) {
-                    Serial.printf("   pt x=%6.2f y=%6.2f z=%6.2f v=%6.2f\n",
-                                  obj.x, obj.y, obj.z, obj.velocity);
-                }
-#endif
-                if (isThreat(obj)) {
-                    float dist = sqrtf(obj.x * obj.x + obj.y * obj.y);
-                    if (dist < primaryThreat.distance_m) {
-                        primaryThreat.distance_m = dist;
-                        primaryThreat.approach_angle_deg = atan2f(obj.x, obj.y) * (180.0f / M_PI);
-                        primaryThreat.closing_speed_mps = fabsf(obj.velocity);
-                        primaryThreat.isValid = true;
-                    }
+                if (obj.y >= MIN_REAR_DIST_M && obj.y <= MAX_REAR_DIST_M &&
+                    fabsf(obj.x) <= MAX_LANE_OFFSET_M && n < MAX_POINTS) {
+                    px[n] = obj.x;
+                    py[n] = obj.y;
+                    pd[n] = sqrtf(obj.x * obj.x + obj.y * obj.y);
+                    pv[n] = obj.velocity;
+                    n++;
                 }
             }
         }
         offset += tlv.length;
     }
 
+    // Background speed: a static point at angle theta reads v = vBg * cos(theta), so the median
+    // of v / cos(theta) over the points is the radar's own speed away from the scene.
+    // Clamped to >= 0: the radar faces backwards, so the scene can only recede; this also
+    // stops a big approaching target from being mistaken for the background.
+    uint32_t nb = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        float cosT = (pd[k] > 0.01f) ? py[k] / pd[k] : 0.0f;
+        if (cosT >= 0.5f) bgRatio[nb++] = pv[k] / cosT;   // within +-60 deg of straight back
+    }
+    float vBg = 0.0f;
+    if (nb >= MIN_BG_POINTS) {
+        std::nth_element(bgRatio, bgRatio + nb / 2, bgRatio + nb);
+        vBg = std::max(0.0f, bgRatio[nb / 2]);
+    }
+
+    // Keep only points that move differently from the background (= actually moving).
+    uint32_t moving = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        float cosT = (pd[k] > 0.01f) ? py[k] / pd[k] : 0.0f;
+        if (fabsf(pv[k] - vBg * cosT) >= MOVING_VEL_MS) {
+            px[moving] = px[k]; py[moving] = py[k]; pd[moving] = pd[k]; pv[moving] = pv[k];
+            moving++;
+        }
+    }
+    n = moving;
+
+    // Pick the cluster centre: where we were tracking, or else the closest approaching point.
+    Cluster c = {false, 0.0f, 0.0f, 0.0f};
+    float seed = -1.0f;
+    if (tracking) {
+        seed = smoothDist;
+    } else {
+        for (uint32_t k = 0; k < n; k++) {
+            if (pv[k] < MIN_APPROACH_VEL_MS && (seed < 0.0f || pd[k] < seed)) seed = pd[k];
+        }
+    }
+    if (seed >= 0.0f) {
+        float gate = CLUSTER_GATE_M * (missStreak + 1);
+        float sd = 0.0f, sv = 0.0f, sx = 0.0f, sy = 0.0f;
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            if (fabsf(pd[k] - seed) <= gate) {
+                sd += pd[k]; sv += pv[k]; sx += px[k]; sy += py[k];
+                m++;
+            }
+        }
+        if (m > 0) {
+            c.found = true;
+            c.dist = sd / m;
+            c.vel = sv / m;
+            c.angleDeg = atan2f(sx / m, sy / m) * (180.0f / M_PI);
+        }
+    }
+
+    // only report a target that has been continuously approaching (see approach filter above)
+    VehicleThreat primaryThreat = confirmThreat(c);
+
+    // FIX: Restructured this entire block so xQueueSend happens unconditionally
     if (primaryThreat.isValid) {
         digitalWrite(LED_PIN, HIGH);
-        Serial.printf("THREAT_DETECTED Dist: %.2f m | Angle: %.1f deg | Speed: %.2f m/s\n",
+        
+#ifdef USE_BRIDGE
+        BRIDGE.print("THREAT_DETECTED Dist: ");
+        BRIDGE.println(primaryThreat.distance_m);
+#else
+        // Only print debug info if we aren't using the USB bridge 
+        // (printing this mid-stream can confuse the Python script)
+        Serial.printf("TARGET_ALERT | Dist: %5.2fm | Speed: %5.1fm/s\n",
                       primaryThreat.distance_m,
-                      primaryThreat.approach_angle_deg,
                       primaryThreat.closing_speed_mps);
+#endif
     } else {
         digitalWrite(LED_PIN, LOW);
-        Serial.println("CLEAR");
+#ifdef USE_BRIDGE
+        BRIDGE.println("CLEAR");
+#endif
     }
 
     // --- ALWAYS send to Bluetooth, even if empty ---
@@ -279,12 +447,9 @@ void resetPacketParser() {
     packetLength = 0;
     expectedPacketLength = 0;
     collectingPacket = false;
-    memset(syncBuffer, 0, sizeof(syncBuffer));
 }
 
 void receiveRadarByte(uint8_t value) {
-    statBytes++;
-
     if (!collectingPacket) {
         memmove(syncBuffer, syncBuffer + 1, 7);
         syncBuffer[7] = value;
@@ -299,7 +464,6 @@ void receiveRadarByte(uint8_t value) {
     }
 
     if (packetLength >= MAX_PACKET_SIZE) {
-        statBadPackets++;
         resetPacketParser();
         return;
     }
@@ -311,7 +475,6 @@ void receiveRadarByte(uint8_t value) {
         memcpy(&totalLength, packetBuffer + 12, sizeof(totalLength));
 
         if (totalLength < HEADER_SIZE || totalLength > MAX_PACKET_SIZE) {
-            statBadPackets++;
             resetPacketParser();
             return;
         }
@@ -324,41 +487,32 @@ void receiveRadarByte(uint8_t value) {
     }
 }
 
-// Health line every 2 s
-static void printRadarStats() {
-    uint32_t now = millis();
-    if (now - lastStatMs < 2000) return;
-    lastStatMs = now;
-    Serial.printf("[RADAR STATS] bytes=%lu frames=%lu bad=%lu%s\n",
-                  (unsigned long)statBytes, (unsigned long)statFrames,
-                  (unsigned long)statBadPackets,
-                  statBytes == 0  ? "  <-- NO DATA from bridge (radar not started? wrong COM port?)" :
-                  statFrames == 0 ? "  <-- bytes but no valid frames (RX overflow / baud mismatch)" : "");
-}
-
 // ---------------------------------------------------------
 // THE RTOS SENSOR TASK
 // ---------------------------------------------------------
 void readRadarTask(void *pvParameters) {
     for (;;) {
-#ifdef USE_USB_BRIDGE
-        while (Serial.available() > 0) {
-            receiveRadarByte((uint8_t)Serial.read());
+#ifdef USE_BRIDGE
+        // Read binary data funneled down the laptop USB cable
+        while (BRIDGE.available() > 0) {
+            uint8_t value = (uint8_t)BRIDGE.read();
+            if (isConfigRequest(value)) {
+                // bridge.py (re)started: resend config, then resync on the next frame
+                resetPacketParser();
+                sendRadarConfiguration();
+                drainSerialInput();
+                break;
+            }
+            receiveRadarByte(value);
         }
 #else
+        // Read binary data directly from the physical radar pin
         while (Serial2.available() > 0) {
-            receiveRadarByte((uint8_t)Serial2.read());
+            uint8_t value = (uint8_t)Serial2.read();
+            receiveRadarByte(value);
         }
 #endif
-        printRadarStats();
-
-        // Radar never started (no frames) -> resend the full config
-        if (statFrames == 0 && millis() - lastConfigMs > CONFIG_RETRY_MS) {
-            Serial.println("[RADAR] No frames yet - resending config...");
-            sendRadarConfiguration();
-        }
-
-        // 1 tick (was 5 ms): at 921600 baud ~460 bytes arrive every 5 ms
-        vTaskDelay(1);
+        // Yield to the RTOS scheduler
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
