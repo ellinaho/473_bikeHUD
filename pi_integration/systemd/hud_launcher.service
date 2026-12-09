@@ -1,0 +1,18 @@
+# systemd *user* service: at boot, wait for a long press on the encoder button, then start the HUD.
+# Use this INSTEAD of bikehud.service (which starts the HUD right away). Don't enable both:
+# two HUDs would fight over the display and the BLE connections.
+# Needs `loginctl enable-linger $USER`. Install: see "Start the HUD with a long press" in
+# pi_integration/README.md. Assumes the repo is at ~/473_bikeHUD.
+
+[Unit]
+Description=BikeHUD launcher (long press the encoder to start the HUD)
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/473_bikeHUD/.venv/bin/python %h/473_bikeHUD/pi_integration/hud_launcher.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

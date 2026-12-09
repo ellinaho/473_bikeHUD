@@ -143,8 +143,9 @@ def main():
 
     print("BikeHUD Engine running. Waiting for sensor data...")
 
+    quit_requested = False   # set by holding the knob's button for 3 s (see encoder.py)
     try:
-        while True:
+        while not quit_requested:
             if display.should_quit():
                 break
 
@@ -175,7 +176,13 @@ def main():
                         cmd = data["cmd"]
 
                         # --- Process the physical clicks ---
-                        if cmd == "toggle_debug":
+                        if cmd == "quit_hud":
+                            # exits main.py, which ends run_hud.sh; hud_launcher.py then waits
+                            # for the next long press to start the HUD again
+                            print("[UI] Button held 3s: quitting the HUD")
+                            quit_requested = True
+                            break
+                        elif cmd == "toggle_debug":
                             state.debug = not state.debug
                             print(f"[UI] Debug screen {'ON' if state.debug else 'OFF'}")
                         elif cmd == "toggle_size":

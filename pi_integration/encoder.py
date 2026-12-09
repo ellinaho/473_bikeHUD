@@ -3,7 +3,8 @@
 2. Read raw encoder events with read_raw_encoder()
 3. Translate raw events to encoder actions (click, scroll) with get_encoder_action()
 4. Update HUD mode based on encoder scroll with update_HUD_mode() (mode 1 -> mode 2, etc)
-5. Handle click actions with handle_clicks() (short press = small/big, long press = debug screen)
+5. Handle click actions with handle_clicks() (short press = small/big, long press = debug screen,
+   hold for quit_hold_s (3 s) = quit the HUD, back to hud_launcher.py)
 6. Clear unread events in buffer with clear_buff()
 
 """
@@ -27,12 +28,15 @@ class HUDAction(IntEnum):
     SCROLL_CCW = 2
     SHORT_PRESS = 3
     LONG_PRESS = 4
+    QUIT_PRESS = 5   # held for quit_hold_s (3 s): quit the HUD
 
 class HUDEncoder:
     def __init__(self): 
         self.devices = []       # button is one device, spinning is one device
-        self.time_pressed = 0.0     # logs when the button was first pressed
-        self.long_press_thresh = 0.5  # TODO: what counts as long press
+        self.time_pressed = None    # time.monotonic() when the button went down (None = not held)
+        self.long_press_thresh = 0.5  # held at least this long (but < quit_hold_s) = long press
+        self.quit_hold_s = 3.0        # held this long = quit the HUD (fires while still held)
+        self.quit_fired = False       # quit already sent for this press: ignore its release
 
     def encoder_init(self, target_names: list = ["rotary@", "button@"]):
         "Find and attach device paths for the encoder and button"
@@ -74,17 +78,28 @@ class HUDEncoder:
                 elif event.value < 0:
                     action = HUDAction.SCROLL_CCW
             
-            # for clicking
+            # for clicking. Durations use time.monotonic(), not the event timestamps (wall
+            # clock), because gps.py can step the system clock while the button is held.
             elif event.type == evdev.ecodes.EV_KEY:
                 if event.value == 1:  # key was pressed down (falling edge)
-                    self.time_pressed = event.timestamp()
-                elif event.value == 0:  # key was released (rising)
-                    press_duration = event.timestamp() - self.time_pressed
+                    self.time_pressed = time.monotonic()
+                    self.quit_fired = False
+                elif event.value == 0 and self.time_pressed is not None:  # released (rising)
+                    press_duration = time.monotonic() - self.time_pressed
+                    self.time_pressed = None
+                    if self.quit_fired:
+                        continue   # this press already quit the HUD
                     if press_duration >= self.long_press_thresh:
                         action = HUDAction.LONG_PRESS
                     else:
                         action = HUDAction.SHORT_PRESS
-                        
+
+        # still held past the quit threshold: quit now, without waiting for the release
+        if (self.time_pressed is not None and not self.quit_fired
+                and time.monotonic() - self.time_pressed >= self.quit_hold_s):
+            self.quit_fired = True
+            action = HUDAction.QUIT_PRESS
+
         return action
 
     @staticmethod
@@ -102,6 +117,8 @@ class HUDEncoder:
 
     def handle_clicks(self, action: HUDAction) -> str:
         "translate click actions into commands"
+        if action == HUDAction.QUIT_PRESS:
+            return "quit_hud"
         if action == HUDAction.LONG_PRESS:
             return "toggle_debug"
         elif action == HUDAction.SHORT_PRESS:

@@ -12,33 +12,41 @@ chmod +x run_hud.sh               # first time only
 ```
 Check the output for `Started SixOS with dimensions ...`, `Connected to rotary@...`, and GPS / BLE messages.
 
-## Run on boot (systemd)
+## Run on boot (systemd): long press to start, hold 3 s to quit
 
-* `systemd/bikehud.service` starts `main.py` (through `run_hud.sh`) at boot
-* No desktop or auto-login is needed. 
-* The service file assumes the repo is at `~/473_bikeHUD`. Edit `ExecStart` if it's somewhere else.
+At boot the Pi waits with a dark screen. `systemd/hud_launcher.service` runs `hud_launcher.py`, which watches the encoder button:
+
+* **Hold the button 1.5 s** (HUD not running): starts the HUD with `./run_hud.sh` (no options).
+* **Inside the HUD:** short press = big/small view, hold 0.5 to 3 s and release = debug screen on/off, **hold 3 s = quit the HUD**. It quits at the 3 s mark, while you're still holding.
+* After the HUD quits (or crashes, or ESC), the launcher waits for the next 1.5 s hold.
+
+No desktop or auto-login is needed. The service file assumes the repo is at `~/473_bikeHUD`. Edit `ExecStart` if it's somewhere else.
 
 **Add it to systemd (one time):**
 ```bash
 sudo loginctl enable-linger $USER
 mkdir -p ~/.config/systemd/user
-cp ~/473_bikeHUD/pi_integration/systemd/bikehud.service ~/.config/systemd/user/
+cp ~/473_bikeHUD/pi_integration/systemd/hud_launcher.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now bikehud
+systemctl --user disable --now bikehud 2>/dev/null   # the old start-right-away service, if it was set up
+systemctl --user enable --now hud_launcher
 ```
 Copy and `daemon-reload` again if you change the service file. Reboot to check that it comes up on its own.
 
 **Day-to-day commands:**
 ```bash
-systemctl --user stop bikehud      # stop until next boot (still enabled)
-systemctl --user start bikehud     # start it again
-systemctl --user restart bikehud   # restart after pulling new code
-systemctl --user status bikehud    # is it running?
-journalctl --user -u bikehud -f    # live logs (BLE / GPS / UI prints)
-systemctl --user disable --now bikehud   # stop and don't start on boot anymore
+systemctl --user stop hud_launcher      # stop the launcher (and the HUD, if it's running)
+systemctl --user restart hud_launcher   # restart after pulling new code
+systemctl --user status hud_launcher    # is it running?
+journalctl --user -u hud_launcher -f    # live logs: launcher and HUD (BLE / GPS / UI prints)
+systemctl --user disable --now hud_launcher   # stop and don't start on boot anymore
 ```
 
 Stop the service before running `main.py` or `run_hud.sh` by hand. Two copies would fight over the display and the BLE connections.
+
+The HUD isn't restarted automatically if it crashes: hold the button again to restart it.
+
+**Start the HUD right at boot instead (no button):** `systemd/bikehud.service` runs `run_hud.sh` at boot and restarts it whenever it exits, including after a 3 s hold. Install it the same way with `bikehud` in place of `hud_launcher`, and only enable one of the two.
 
 ---
 

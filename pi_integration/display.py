@@ -466,7 +466,7 @@ class SixVisionDisplay:
         s = self.screen
         s.fill(BLACK)
 
-        title = self.font_debug_head.render("DEBUG  (hold to exit)", True, WHITE)
+        title = self.font_debug_head.render("DEBUG  (hold: close, hold 3s: quit HUD)", True, WHITE)
         s.blit(title, (W * 0.04, H * 0.03))
         clock = self.font_debug.render(DISPLAY_DATA["time"], True, LIGHT_GREY)
         s.blit(clock, clock.get_rect(topright=(W * 0.96, H * 0.04)))
