@@ -6,5 +6,6 @@
 
 void setupBLE();
 void bleTask(void *pvParameters); // Task for BLE communication, runs on Core 0
+bool bleHudConnected();            // true while the HUD Pi is connected over BLE
 
 #endif

@@ -19,6 +19,7 @@ At boot the Pi waits with a dark screen. `systemd/hud_launcher.service` runs `hu
 * **Hold the button 1.5 s** (HUD not running): starts the HUD with `./run_hud.sh` (no options).
 * **Inside the HUD:** short press = big/small view, hold 0.5 to 3 s and release = debug screen on/off, **hold 3 s = quit the HUD**. It quits at the 3 s mark, while you're still holding.
 * After the HUD quits (or crashes, or ESC), the launcher waits for the next 1.5 s hold.
+* **Radar power follows the HUD:** the ESP keeps the radar stopped (`sensorStop`) until the HUD connects over BLE, then sends the full config (radar data starts ~6 s after the HUD starts). About 15 s after the HUD disconnects (quit, crash or power loss) it stops the radar again so it doesn't overheat. The launcher disconnects the ESP every time the HUD exits. The radar board stays powered; it just stops transmitting and processing.
 
 No desktop or auto-login is needed. The service file assumes the repo is at `~/473_bikeHUD`. Edit `ExecStart` if it's somewhere else.
 

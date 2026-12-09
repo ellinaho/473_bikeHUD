@@ -6,6 +6,10 @@ and holding the knob's button for HOLD_S seconds runs ./run_hud.sh (no options).
 holding the button for 3 s quits it (see encoder.py); the HUD also exits on ESC or a crash.
 Either way the launcher then goes back to waiting for the next long press.
 
+Radar power: the ESP only runs the radar while the HUD is connected to it over BLE, and stops it
+~15 s after the link drops. BlueZ can keep that link open after the HUD process is gone (e.g. after
+a crash), so the launcher disconnects the ESP explicitly every time the HUD exits.
+
 The launcher only watches the button while the HUD is NOT running. It closes the button device
 before starting the HUD and reopens it afterwards, so presses meant for the HUD (long press =
 debug screen) never reach the launcher and can't start a second copy.
@@ -19,6 +23,8 @@ import subprocess
 import time
 
 import evdev
+
+from ble_watchdog import ESP32_MAC
 
 HOLD_S = 1.5           # how long the button must be held to start the HUD
 BUTTON_NAME = "button@"   # same device name encoder.py looks for
@@ -60,6 +66,16 @@ def wait_for_long_press(dev):
             return
 
 
+def disconnect_esp():
+    """Drop the BLE link to the ESP so it stops the radar (see the docstring above)."""
+    try:
+        subprocess.run(["bluetoothctl", "disconnect", ESP32_MAC], timeout=8,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("[LAUNCHER] disconnected the ESP: radar stops in ~15 s", flush=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"[LAUNCHER] could not disconnect the ESP: {e}", flush=True)
+
+
 def main():
     while True:
         dev = open_button()
@@ -75,6 +91,7 @@ def main():
             print(f"[LAUNCHER] HUD exited with code {code}", flush=True)
         except OSError as e:
             print(f"[LAUNCHER] could not start the HUD: {e}", flush=True)
+        disconnect_esp()
         time.sleep(1.0)   # let the HUD release the display/BLE before listening again
 
 

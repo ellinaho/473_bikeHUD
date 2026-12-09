@@ -8,7 +8,11 @@
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8" // specific data point (eg "threat data")
 
 static BLECharacteristic *pCharacteristic = NULL; // pointer to the characteristic so we can update its value later
-static bool deviceConnected = false;              // tracks if a Pi is currently connected to the ESP32
+static volatile bool deviceConnected = false;     // tracks if a Pi is currently connected to the ESP32
+                                                  // (volatile: read by the radar task on the other core)
+
+// radar.cpp turns the radar on while the HUD is connected and off a while after it leaves
+bool bleHudConnected() { return deviceConnected; }
 
 
 // SERVER CALLBACKS: listens for background events (pi connecting or disconnecting)

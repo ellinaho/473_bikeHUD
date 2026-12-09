@@ -1,4 +1,5 @@
 #include "radar.h"
+#include "ble.h"
 #include <string.h>
 #include <math.h>
 #include <algorithm>
@@ -265,6 +266,18 @@ void sendRadarConfiguration() {
 #endif
 }
 
+// Stop the radar's chirping and processing (the board stays powered but idles much cooler).
+// sendRadarConfiguration() starts it again: its command list ends with sensorStart.
+void sendRadarStop() {
+#ifdef USE_BRIDGE
+    BRIDGE.println("ESP32_READY");   // tells bridge.py the ESP answered, so it stops asking for config
+    BRIDGE.println("sensorStop");
+#else
+    Serial1.println("sensorStop");
+#endif
+    Serial.println("[RADAR] sensorStop sent (HUD not connected).");
+}
+
 #ifdef USE_BRIDGE
 // ---------------------------------------------------------
 // CONFIG REQUEST FROM BRIDGE
@@ -320,7 +333,8 @@ void setupRadarHardware() {
     delay(3000);
 #endif
 
-    sendRadarConfiguration();
+    // Radar stays off until the HUD connects over BLE (see updateRadarPower below).
+    sendRadarStop();
 
 #ifdef USE_BRIDGE
     drainSerialInput();
@@ -504,18 +518,61 @@ void receiveRadarByte(uint8_t value) {
 }
 
 // ---------------------------------------------------------
+// RADAR ON/OFF WITH THE HUD
+// The radar only runs while the HUD Pi is connected over BLE, so it doesn't heat up while
+// the HUD is off. The HUD connects when ./run_hud.sh starts and the link drops when the HUD
+// quits (hud_launcher.py also disconnects it explicitly), crashes or loses power.
+// RADAR_OFF_DELAY_MS rides through the HUD's normal BLE reconnects without restarting the radar.
+// ---------------------------------------------------------
+#define RADAR_OFF_DELAY_MS 15000
+
+static bool radarRunning = false;
+static bool hudSeen = false;        // HUD connected at least once since the last stop
+static uint32_t lastHudMs = 0;      // millis() when the HUD was last seen connected
+
+static void updateRadarPower() {
+    uint32_t now = millis();
+    if (bleHudConnected()) {
+        hudSeen = true;
+        lastHudMs = now;
+    }
+    bool wanted = hudSeen && (now - lastHudMs < RADAR_OFF_DELAY_MS);
+
+    if (wanted && !radarRunning) {
+        Serial.println("[RADAR] HUD connected: starting radar");
+        resetPacketParser();
+        resetTrack();
+        sendRadarConfiguration();   // ~6 s: full config, ends with sensorStart
+#ifdef USE_BRIDGE
+        drainSerialInput();
+#endif
+        radarRunning = true;
+    } else if (!wanted && radarRunning) {
+        Serial.println("[RADAR] HUD gone: stopping radar");
+        sendRadarStop();
+        resetPacketParser();
+        resetTrack();
+        digitalWrite(LED_PIN, LOW);
+        radarRunning = false;
+        hudSeen = false;
+    }
+}
+
+// ---------------------------------------------------------
 // THE RTOS SENSOR TASK
 // ---------------------------------------------------------
 void readRadarTask(void *pvParameters) {
     for (;;) {
+        updateRadarPower();
 #ifdef USE_BRIDGE
         // Read binary data funneled down the laptop USB cable
         while (BRIDGE.available() > 0) {
             uint8_t value = (uint8_t)BRIDGE.read();
             if (isConfigRequest(value)) {
-                // bridge.py (re)started: resend config, then resync on the next frame
+                // bridge.py (re)started: restore the radar's state (running or stopped)
                 resetPacketParser();
-                sendRadarConfiguration();
+                if (radarRunning) sendRadarConfiguration();
+                else sendRadarStop();
                 drainSerialInput();
                 break;
             }

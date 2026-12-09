@@ -2,6 +2,7 @@ import os
 import sys
 import threading
 import queue
+import subprocess
 import time
 import traceback
 from copy import copy
@@ -9,7 +10,7 @@ from copy import copy
 # --- Import custom peripherals ---
 from gps import PA1616D_GPS, CLOCK_SET_THRESHOLD_S, set_system_clock
 from encoder import HUDEncoder, HUDMode, HUDAction
-from ble_watchdog import ble_worker
+from ble_watchdog import ble_worker, ESP32_MAC
 from display import SixVisionDisplay, update_display_data, is_threat_showing
 from events import post
 from demo_ride import DemoRide
@@ -206,6 +207,13 @@ def main():
         print("\nShutting down HUD Engine.")
     finally:
         display.display_close()
+        # drop the BLE link to the ESP so it stops the radar (it runs only while the HUD is
+        # connected). Exiting alone may leave BlueZ holding the link open.
+        try:
+            subprocess.run(["bluetoothctl", "disconnect", ESP32_MAC], timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 if __name__ == "__main__":
     main()
