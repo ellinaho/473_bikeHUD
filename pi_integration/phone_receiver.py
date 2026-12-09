@@ -2,7 +2,7 @@
 BLE navigation receiver, ran on Raspberry Pi
 
 Pi acts as a BLE peripheral (GATT server) that the phone app connects to. The app writes nav packets
-(see nav_packet.py) to NAV_CHAR_UUID and the newest one is kept in self.nav for the display.
+(see phone_packet.py) to NAV_CHAR_UUID and the newest one is kept in self.nav for the display.
 """
 
 import asyncio
