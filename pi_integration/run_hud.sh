@@ -3,7 +3,10 @@
 # This is what systemd/bikehud.service runs at boot. To run it by hand (no venv activation needed):
 #     cd ~/473_bikeHUD/pi_integration
 #     chmod +x run_hud.sh      # first time only
-#     ./run_hud.sh             # Ctrl+C to stop
+#     ./run_hud.sh             # HDMI display, real GPS speed/trip. Ctrl+C to stop
+#     ./run_hud.sh --web       # no HDMI: view it in a browser at http://<pi-address>:8000
+#     ./run_hud.sh --demo      # speed/trip follow the phone app's simulated ride (expo demo)
+#     ./run_hud.sh --web --demo
 # If the boot service is set up, stop it first (systemctl --user stop bikehud): two copies would
 # fight over the display and the BLE connections.
 #
@@ -16,7 +19,7 @@
 #   4. runs main.py with the project venv, ~/473_bikeHUD/.venv (../.venv from here). If that doesn't
 #      exist it tries ../venv, .venv, venv, ~/.venv, ~/venv in that order, then system python3
 #      (which won't have bleak/bless/pyserial, so set up the venv).
-#      Extra arguments (like --window or --web) are passed through to main.py.
+#      Extra arguments (like --window, --web or --demo) are passed through to main.py.
 
 cd "$(dirname "$(readlink -f "$0")")"
 

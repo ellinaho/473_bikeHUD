@@ -6,6 +6,9 @@
 cd ~/473_bikeHUD/pi_integration
 chmod +x run_hud.sh               # first time only
 ./run_hud.sh                      # the full HUD on the HDMI display. Ctrl+C to stop.
+./run_hud.sh --web                # no HDMI: view it at http://<pi-address>:8000
+./run_hud.sh --demo               # expo demo: speed/trip follow the phone app's simulated ride
+./run_hud.sh --web --demo         # both
 ```
 Check the output for `Started SixOS with dimensions ...`, `Connected to rotary@...`, and GPS / BLE messages.
 

@@ -12,6 +12,7 @@ from encoder import HUDEncoder, HUDMode, HUDAction
 from ble_watchdog import ble_worker
 from display import SixVisionDisplay, update_display_data, is_threat_showing
 from events import post
+from demo_ride import DemoRide
 import web_view
 
 WORKER_RESTART_S = 2.0     # pause before restarting a worker thread that crashed or gave up
@@ -30,6 +31,7 @@ class HUDState:
         self.radar_time = 0.0    # (display treats data older than its *_STALE_S as gone)
         self.nav_time = 0.0
         self.debug = True        # start on the debug screen; long press toggles it
+        self.demo = None         # --demo: DemoRide, speed/trip from the phone's nav simulation
 
 # --- Worker Threads ---
 
@@ -117,6 +119,11 @@ def main():
     # --window: 640x360 window instead of fullscreen (e.g. X11-forwarded over ssh -Y)
     # --web: no window at all; view the HUD in a browser at http://<pi-address>:8000
     web = "--web" in sys.argv
+    # --demo: speed and trip distance follow the phone's simulated ride instead of the GPS
+    # (for the expo, where nobody actually rides). Works with or without --web.
+    if "--demo" in sys.argv:
+        state.demo = DemoRide()
+        print("[DEMO] speed/trip come from the phone's nav simulation, not GPS")
     if web:
         os.environ["SDL_VIDEODRIVER"] = "dummy"
         web_view.start()
@@ -156,6 +163,8 @@ def main():
                     elif source == "nav":
                         state.nav = data
                         state.nav_time = timestamp
+                        if state.demo:
+                            state.demo.update(data)
                     elif source == "ble":
                         state.ble = data
                     elif source == "encoder":

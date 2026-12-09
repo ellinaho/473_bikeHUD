@@ -14,9 +14,15 @@ To see the HUD on your laptop (no HDMI display needed):
 ```bash
 cd 473_bikeHUD/pi_integration                  # on the Pi, over normal ssh
 systemctl --user stop bikehud                  # if the boot service is running
-../.venv/bin/python main.py --web
+./run_hud.sh --web
 ```
 Then open `http://<pi-address>:8000` in a browser on the laptop. Logs stay in the SSH terminal; Ctrl+C to quit. Nothing is drawn on the HDMI display in this mode.
+
+Expo demo (nobody actually riding): add `--demo`, then start a route in the phone app with simulate on. The HUD's speed and trip distance then follow the phone's simulated ride instead of the Pi's GPS (turns, radar and clock work as usual). Works on its own or together with `--web`:
+```bash
+./run_hud.sh --demo           # HDMI display
+./run_hud.sh --web --demo     # browser view
+```
 
 ## Common Issues & Solutions
 

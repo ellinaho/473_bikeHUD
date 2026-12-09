@@ -554,6 +554,8 @@ def build_debug_cols(state):
         nav.append((f"{TURN_NAMES.get(n.turn, n.turn)} in {format_imperial(n.dist)}", WHITE, T))
         nav.append((f"'{n.street}'", WHITE, T))
         nav.append((f"last update: {_age(n.last_update)}", LIGHT_GREY, T))
+    if getattr(state, "demo", None):
+        nav.append((f"DEMO: {state.demo.speed_mph()} mph   trip {state.demo.trip_mi():.2f} mi", GREEN, T))
 
     return [gps + ble, radar + nav]
 
@@ -577,7 +579,13 @@ def update_display_data(state=None):
         if DISPLAY_DATA["debug"]:
             DISPLAY_DATA["debug_cols"] = build_debug_cols(state)
 
-        if gps_fresh and state.gps and getattr(state.gps, "valid", False):
+        demo = getattr(state, "demo", None)
+        if demo:
+            # --demo: follow the phone's simulated ride (see demo_ride.py)
+            DISPLAY_DATA["speed"] = demo.speed_mph()
+            DISPLAY_DATA["units"] = "mph"
+            DISPLAY_DATA["trip_mi"] = demo.trip_mi()
+        elif gps_fresh and state.gps and getattr(state.gps, "valid", False):
             speed_kph = float(getattr(state.gps, "speed", 0.0))
             DISPLAY_DATA["speed"] = max(0, round(speed_kph * KPH_TO_MPH))
             DISPLAY_DATA["units"] = "mph"
@@ -586,7 +594,7 @@ def update_display_data(state=None):
             DISPLAY_DATA["units"] = "mph"
         # trip distance: gps.py only adds to it while moving with a fix, so the last value is
         # always right to show, even when the fix drops (it just stops counting)
-        if state.gps:
+        if state.gps and not demo:
             DISPLAY_DATA["trip_mi"] = float(getattr(state.gps, "dist", 0.0)) * KM_TO_MI
 
         if nav_fresh and state.nav and getattr(state.nav, "valid", False):
