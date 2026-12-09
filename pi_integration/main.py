@@ -1,15 +1,22 @@
+import os
+import sys
 import threading
 import queue
 import time
-import asyncio
-import struct
-from bleak import BleakClient
+import traceback
+from copy import copy
 
 # --- Import custom peripherals ---
-from gps import PA1010D_GPS
+from gps import PA1616D_GPS, CLOCK_SET_THRESHOLD_S, set_system_clock
 from encoder import HUDEncoder, HUDMode, HUDAction
-from phone_receiver import PhoneReceiver
-from hud import HUDDisplay
+from ble_watchdog import ble_worker
+from display import SixVisionDisplay, update_display_data, is_threat_showing
+from events import post
+from demo_ride import DemoRide
+import web_view
+
+WORKER_RESTART_S = 2.0     # pause before restarting a worker thread that crashed or gave up
+CLOCK_RETRY_S = 60.0       # if setting the system clock fails, wait this long before trying again
 
 # --- Global State Struct ---
 class HUDState:
@@ -17,144 +24,181 @@ class HUDState:
         self.radar = {"tier": 0, "dist": 0.0, "speed": 0.0, "angle": 0.0}
         self.gps = None
         self.nav = None
-        self.mode = HUDMode.MODE0
-        self.display_on = True
+        self.mode = HUDMode.MODE0  # knob: which info is shown (0 time, 1 distance, 2 speed)
+        self.big = True            # short click: main content big in the centre vs small at the bottom
+        self.ble = None          # link status from ble_watchdog
+        self.gps_time = 0.0      # monotonic time of last GPS / radar / nav update
+        self.radar_time = 0.0    # (display treats data older than its *_STALE_S as gone)
+        self.nav_time = 0.0
+        self.debug = True        # start on the debug screen; long press toggles it
+        self.demo = None         # --demo: DemoRide, speed/trip from the phone's nav simulation
 
 # --- Worker Threads ---
 
-def run_radar(q):
-    """Background task for ESP32 BLE Radar connection."""
-    ESP32_MAC = "8c:94:df:b8:5a:0a"
-    CHARACTERISTIC_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+def supervised(name, target, *args):
+    """Run a worker forever. If it crashes (or returns), log it and start it again.
 
-    def handle_radar_packet(sender, data):
-        # Extract 3 floats and 1 bool to match the C++ struct
-        dist, angle, speed, is_valid = struct.unpack('<fff?', data[:13])
-        tier = 1 if is_valid else 0
-        # Priority 1: Safety Critical
-        q.put((1, time.monotonic(), ("radar", {"tier": tier, "dist": dist, "speed": speed, "angle": angle})))
+    Without this, an unexpected error kills the thread for good while main.py keeps running,
+    so systemd never restarts anything and the HUD silently freezes on the last values.
+    """
+    while True:
+        try:
+            target(*args)
+            print(f"[{name}] worker stopped, restarting in {WORKER_RESTART_S}s", flush=True)
+        except Exception:
+            print(f"[{name}] worker crashed, restarting in {WORKER_RESTART_S}s:\n"
+                  + traceback.format_exc(), flush=True)
+        time.sleep(WORKER_RESTART_S)
 
-    async def esp32_worker():
-        while True:
-            try:
-                async with BleakClient(ESP32_MAC) as client:
-                    await client.start_notify(CHARACTERISTIC_UUID, handle_radar_packet)
-                    while client.is_connected:
-                        await asyncio.sleep(1.0)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                await asyncio.sleep(2.0)
-                
-    asyncio.run(esp32_worker())
-
-def nav_worker(q):
-    """Runs the phone BLE GATT server."""
-    async def run():
-        rx = PhoneReceiver()
-        await rx.start()
-        while True:
-            # Priority 2: Navigation
-            q.put((2, time.monotonic(), ("nav", rx.get_nav())))
-            await asyncio.sleep(1.0)
-    asyncio.run(run())
 
 def gps_worker(q):
-    """Runs the I2C GPS reads."""
-    gps = PA1010D_GPS()
-    if not gps.gps_init():
-        print("[GPS] Failed to initialize")
-        return
-        
-    while True:
-        if gps.get_nmea_data():
+    """Runs the UART GPS reads. Also sets the system clock from GPS time (the Pi has no RTC)."""
+    gps = PA1616D_GPS()
+    try:
+        if not gps.gps_init():
+            # no ack only means config wasn't confirmed; GPS still outputs RMC/GGA by default
+            print("[GPS] Init not acknowledged, continuing to read anyway", flush=True)
+
+        last_valid = None
+        last_clock_try = None
+        while True:
+            new_reading = gps.get_nmea_data()
+            # update_gps_obj also detects stale fixes when no new sentence arrives
             d = gps.update_gps_obj()
-            # Priority 3: Speed tracking
-            q.put((3, time.monotonic(), ("gps", d)))
-        time.sleep(0.05)
+            if new_reading or d.valid != last_valid:
+                post(q, 3, "gps", copy(d))
+                last_valid = d.valid
+
+            # keep the system clock right using GPS time (no wifi / NTP on the road)
+            if new_reading and d.valid and d.utc_epoch is not None:
+                gps_now = d.utc_epoch + (time.monotonic() - d.utc_mono)
+                retry_ok = last_clock_try is None or time.monotonic() - last_clock_try > CLOCK_RETRY_S
+                if abs(gps_now - time.time()) > CLOCK_SET_THRESHOLD_S and retry_ok:
+                    last_clock_try = time.monotonic()
+                    if set_system_clock(gps_now):
+                        print(f"[GPS] system clock set from GPS: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
+                    else:
+                        print(f"[GPS] could not set system clock (needs sudo); HUD clock still uses GPS time", flush=True)
+            time.sleep(0.05)
+    finally:
+        # release the UART so a restart can open it again
+        uart = getattr(gps, "uart", None)
+        if uart is not None:
+            uart.close()
+
 
 def encoder_worker(q):
-    """Listens to kernel input events."""
+    """Listens to kernel input events. Only reports what the knob did; the main loop owns the
+    mode (so it can ignore turns, e.g. while the debug screen is open)."""
     enc = HUDEncoder()
     try:
-        enc.encoder_init() 
-        enc.clear_buff() 
+        enc.encoder_init()
+        enc.clear_buff()
     except FileNotFoundError:
-        print("[ENCODER] Not found in /dev/input")
-        return
-        
-    curr_mode = HUDMode.MODE0
-    
+        print("[ENCODER] Not found in /dev/input, retrying", flush=True)
+        time.sleep(5.0)
+        return   # supervised() starts it again
+
     while True:
         action = enc.get_encoder_action()
         if action != HUDAction.NONE:
-            new_mode = enc.update_HUD_mode(curr_mode, action)
-            curr_mode = new_mode
             # Priority 4: UI Updates
-            q.put((4, time.monotonic(), ("encoder", {"mode": new_mode, "action": action, "cmd": enc.handle_clicks(action)})))
+            post(q, 4, "encoder", {"action": action, "cmd": enc.handle_clicks(action)})
         time.sleep(0.01)
+
+
+def start_worker(name, target, *args):
+    threading.Thread(target=supervised, args=(name, target, *args), daemon=True, name=name).start()
 
 # --- Main Engine ---
 def main():
     event_queue = queue.PriorityQueue()
     state = HUDState()
 
-    # Timer for the mock radar alert
-    state.clear_radar_time = 0.0
+    # Initialize graphics engine using the new display implementation
+    # --window: 640x360 window instead of fullscreen (e.g. X11-forwarded over ssh -Y)
+    # --web: no window at all; view the HUD in a browser at http://<pi-address>:8000
+    web = "--web" in sys.argv
+    # --demo: speed and trip distance follow the phone's simulated ride instead of the GPS
+    # (for the expo, where nobody actually rides). Works with or without --web.
+    if "--demo" in sys.argv:
+        state.demo = DemoRide()
+        print("[DEMO] speed/trip come from the phone's nav simulation, not GPS")
+    if web:
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        web_view.start()
+    if web or "--window" in sys.argv:
+        display = SixVisionDisplay(width=640, height=360, fullscreen=False)
+    else:
+        display = SixVisionDisplay()
+    if not display.display_init():
+        raise RuntimeError("Failed to initialize SixVision display")
 
-    # Initialize graphics engine
-    display = HUDDisplay()
-
-    # Start all hardware peripherals as background daemon threads
-    #threading.Thread(target=gps_worker, args=(event_queue,), daemon=True).start()
-    threading.Thread(target=encoder_worker, args=(event_queue,), daemon=True).start()
-    threading.Thread(target=nav_worker, args=(event_queue,), daemon=True).start()
-    threading.Thread(target=run_radar, args=(event_queue,), daemon=True).start()
+    # Start all hardware peripherals as background daemon threads (restarted if they crash)
+    start_worker("GPS", gps_worker, event_queue)
+    start_worker("ENCODER", encoder_worker, event_queue)
+    # Both BLE links (ESP radar + phone nav) with auto-reconnect
+    # (no nav_enabled event: the phone link stays on in every mode)
+    start_worker("BLE", ble_worker, event_queue)
 
     print("BikeHUD Engine running. Waiting for sensor data...")
 
     try:
         while True:
+            if display.should_quit():
+                break
+
             # 1. Drain the priority queue
             while not event_queue.empty():
                 try:
-                    priority_rank, timestamp, payload = event_queue.get_nowait()
+                    priority_rank, timestamp, _seq, payload = event_queue.get_nowait()
                     source, data = payload
-                    
+
                     if source == "radar":
                         state.radar = data
+                        state.radar_time = timestamp
                     elif source == "gps":
                         state.gps = data
+                        state.gps_time = timestamp
                     elif source == "nav":
                         state.nav = data
+                        state.nav_time = timestamp
+                        if state.demo:
+                            state.demo.update(data)
+                    elif source == "ble":
+                        state.ble = data
                     elif source == "encoder":
-                        state.mode = data["mode"]
+                        # knob turns change the mode, even on the threat page (it changes which
+                        # info sits at the bottom there), but not while the debug screen is open
+                        if not state.debug:
+                            state.mode = HUDEncoder.update_HUD_mode(state.mode, data["action"])
                         cmd = data["cmd"]
-                        
+
                         # --- Process the physical clicks ---
-                        if cmd == "toggle_display":
-                            state.display_on = not state.display_on
-                        elif cmd == "click_only":
-                            print("[TEST] Fake radar alert injected!")
-                            state.radar = {"tier": 1, "dist": 12.4}
-                            state.clear_radar_time = time.monotonic() + 3.0
-                            
+                        if cmd == "toggle_debug":
+                            state.debug = not state.debug
+                            print(f"[UI] Debug screen {'ON' if state.debug else 'OFF'}")
+                        elif cmd == "toggle_size":
+                            # ignored on the debug screen (nothing to resize) and on the threat page
+                            if not state.debug and not is_threat_showing():
+                                state.big = not state.big
+                                print(f"[UI] {'Big' if state.big else 'Small'} view")
+
                 except queue.Empty:
                     break
 
-            # 2. Automatically clear the fake radar alert after 3 seconds
-            if state.clear_radar_time > 0 and time.monotonic() > state.clear_radar_time:
-                state.radar = {"tier": 0, "dist": 0.0}
-                state.clear_radar_time = 0.0
+            # update the shared display data before rendering
+            update_display_data(state)
 
-            # 2. Render the display
-            display.render(state)
-            
-            # 3. Lock framerate to ~30 FPS
-            time.sleep(0.033)
-            
+            # render will now respect the display object's own on/off state
+            display.render()
+            if web:
+                web_view.publish(display.screen)
+
     except KeyboardInterrupt:
         print("\nShutting down HUD Engine.")
+    finally:
+        display.display_close()
 
 if __name__ == "__main__":
     main()

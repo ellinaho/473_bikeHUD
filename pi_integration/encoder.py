@@ -3,7 +3,7 @@
 2. Read raw encoder events with read_raw_encoder()
 3. Translate raw events to encoder actions (click, scroll) with get_encoder_action()
 4. Update HUD mode based on encoder scroll with update_HUD_mode() (mode 1 -> mode 2, etc)
-5. Handle click actions with handle_clicks() (long press, short press)
+5. Handle click actions with handle_clicks() (short press = small/big, long press = debug screen)
 6. Clear unread events in buffer with clear_buff()
 
 """
@@ -14,11 +14,11 @@ try:
 except ImportError:
     raise ImportError("Install with: pip install evdev")
 
-# TODO: Depends on how many modes we actually have, add mode description
+# Turning the knob cycles the "info" shown on the HUD (see INFO_BY_MODE in display.py)
 class HUDMode(IntEnum):
-    MODE0 = 0 
-    MODE1 = 1
-    MODE2 = 2
+    MODE0 = 0   # time
+    MODE1 = 1   # distance travelled
+    MODE2 = 2   # speed
     MAX_MODES = 3
 
 class HUDAction(IntEnum):
@@ -87,7 +87,8 @@ class HUDEncoder:
                         
         return action
 
-    def update_HUD_mode(self, curr_mode: HUDMode, action: HUDAction) -> HUDMode:
+    @staticmethod
+    def update_HUD_mode(curr_mode: HUDMode, action: HUDAction) -> HUDMode:
         "Translate encoder events to mode switching on HUD"
         if action == HUDAction.SCROLL_CW:
             new_mode = (int(curr_mode) + 1) % HUDMode.MAX_MODES
@@ -102,10 +103,10 @@ class HUDEncoder:
     def handle_clicks(self, action: HUDAction) -> str:
         "translate click actions into commands"
         if action == HUDAction.LONG_PRESS:
-            return "toggle_display"
+            return "toggle_debug"
         elif action == HUDAction.SHORT_PRESS:
-            return "click_only"
-            
+            return "toggle_size"   # small <-> big
+
         return "NONE"
 
     def clear_buff(self):
@@ -118,7 +119,6 @@ if __name__ == "__main__":
     encoder.encoder_init() 
     
     curr_mode = HUDMode.MODE0
-    display_on = True 
     
     print("listening to encoder events:")
     encoder.clear_buff() # flush events during boot
@@ -135,13 +135,8 @@ if __name__ == "__main__":
                     curr_mode = new_mode
                 
                 click_cmd = encoder.handle_clicks(action)
-                if click_cmd == "toggle_display":
-                    display_on = not display_on
-                    state_str = "ON" if display_on else "OFF"
-                    print(f"Command Executed: Turning Display {state_str}")
-                    
-                elif click_cmd == "click_only":
-                    print(f"Command Executed: User clicked inside {curr_mode.name}")
+                if click_cmd != "NONE":
+                    print(f"Command: {click_cmd} (in {curr_mode.name})")
             
             time.sleep(0.01)
             
