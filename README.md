@@ -4,6 +4,8 @@
 
 Full Pi setup (flashing, config, packages, run on boot) is a step-by-step guide in [pi_integration/README.md](pi_integration/README.md). If the boot service is running, stop it first (`systemctl --user stop bikehud`) before running `main.py` by hand.
 
+The phone app (Android, Google Navigation SDK) and the phone-to-Pi nav packet format are in [android/README.md](android/README.md).
+
 To run the HUD by hand over SSH (draws on the Pi's HDMI output; Pi OS Lite, no desktop):
 ```bash
 cd 473_bikeHUD/pi_integration
