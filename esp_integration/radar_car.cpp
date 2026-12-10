@@ -65,6 +65,9 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define MIN_REAR_DIST_M    0.00f
 #define MAX_REAR_DIST_M    30.0f
 #define MAX_LANE_OFFSET_M  6.0f
+// Left/right as mounted: -1 swaps the radar's left and right (it's mounted so a car on the left
+// read as right), so the angle sent to the HUD matches the rider's left/right. 1 = as the radar reports.
+#define RADAR_X_SIGN       -1.0f
 #define MIN_APPROACH_VEL_MS -0.45f  // cluster average velocity below this = approaching
 
 // --- approach filter: only alert on a vehicle that keeps closing in ---
@@ -377,7 +380,7 @@ void processRadarPacket(const uint8_t* data, size_t length) {
 
                 if (obj.y >= MIN_REAR_DIST_M && obj.y <= MAX_REAR_DIST_M &&
                     fabsf(obj.x) <= MAX_LANE_OFFSET_M && n < MAX_POINTS) {
-                    px[n] = obj.x;
+                    px[n] = RADAR_X_SIGN * obj.x;   // left/right swap, see RADAR_X_SIGN
                     py[n] = obj.y;
                     pd[n] = sqrtf(obj.x * obj.x + obj.y * obj.y);
                     pv[n] = obj.velocity;
