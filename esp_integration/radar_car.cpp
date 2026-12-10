@@ -17,6 +17,11 @@
 #define BRIDGE_OVER_PI_UART
 // ==============================================================================
 
+// RADAR_DEBUG_LOG: print one "DBG,..." line per radar frame (what was seen + tracker state).
+//   bridge.py saves these to a CSV in ~/radar_logs/ and prints when a car is first seen, when
+//   tracks start / restart (and why) and when a threat is confirmed. Comment out to turn off.
+#define RADAR_DEBUG_LOG
+
 #define BRIDGE_BAUD   921600   // must match ESP_BAUD in bridge.py
 #define PI_UART_RX    26       // J2 pin 8, from Pi GPIO14 (TX)
 #define PI_UART_TX    25       // J2 pin 7, to Pi GPIO15 (RX)
@@ -25,6 +30,12 @@
 #define BRIDGE Serial2         // hardware UART2 on IO26/IO25; USB Serial stays free for debug logs
 #else
 #define BRIDGE Serial          // USB serial to the laptop
+#endif
+
+#ifdef USE_BRIDGE
+#define DBG_OUT BRIDGE         // debug lines go to bridge.py, which logs them
+#else
+#define DBG_OUT Serial
 #endif
 
 // --- ESP32 Hardware Pins (Used only when PCB arrives) ---
@@ -64,11 +75,17 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // --- detection parameters (CAR: a vehicle closing in on the bike from up to 30 m back) ---
 #define MIN_REAR_DIST_M    0.00f
 #define MAX_REAR_DIST_M    30.0f
-#define MAX_LANE_OFFSET_M  6.0f
+#define MAX_LANE_OFFSET_M  3.0f   // was 6.0: your lane + the next one; skips sidewalks/parked cars
 // Left/right as mounted: -1 swaps the radar's left and right (it's mounted so a car on the left
 // read as right), so the angle sent to the HUD matches the rider's left/right. 1 = as the radar reports.
 #define RADAR_X_SIGN       -1.0f
-#define MIN_APPROACH_VEL_MS -0.45f  // cluster average velocity below this = approaching
+// Approaching = closing faster than 1.5 m/s (3.4 mph). The radar measures speed in ~1.1 m/s steps
+// (16 loops), so ANY small movement near it (someone fidgeting, a flag, a bush) reads as 1.1 m/s;
+// with the old 0.45 m/s bar those counted as "approaching" and the tracker locked onto them.
+#define MIN_APPROACH_VEL_MS -1.5f   // was -0.45
+// Points closer than this are never picked as a new target (the rider, the bike, people standing
+// at the radar). A tracked car still counts once it gets this close.
+#define NEAR_IGNORE_M      1.5f
 
 // --- approach filter: only alert on a vehicle that keeps closing in ---
 // The radar runs at 10 Hz (frameCfg ... 100 ms), so 1 frame = 100 ms.
@@ -98,13 +115,17 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // [TUNE] GAP_FRAMES:      frames with no moving target tolerated mid-track.
 // [TUNE] CLEAR_FRAMES:    once alerting, keep the alert through this many missing frames.
 // [TUNE] SMOOTH_ALPHA:    EMA weight for new distance samples (lower = smoother, laggier).
+// [TUNE] STALL_FRAMES:    an unconfirmed track that isn't approaching for this many frames in a row
+//                         is dropped, so the tracker looks for something else.
+// [TUNE] MAX_UNCONFIRMED_FRAMES: an unconfirmed track older than this is dropped (a real car
+//                         confirms well within 1 s), so it can never get stuck on one thing.
 #define MOVING_VEL_MS     0.45f
 #define MIN_BG_POINTS     5
 #define CLUSTER_GATE_M    2.5f   // a car is ~4.5 m long; the radar mostly sees its front half
 #define APPROACH_FRAMES   5
 #define MIN_APPROACH_HITS 4
 #define MIN_CLOSED_M      1.0f
-#define MIN_AVG_SPEED_MS  0.45f
+#define MIN_AVG_SPEED_MS  1.0f    // was 0.45: the track must close at >= 1 m/s on average
 #define AWAY_VEL_MS       0.2f
 #define AWAY_FRAMES       3
 #define MAX_BACKOFF_M     1.0f
@@ -112,6 +133,8 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define CLEAR_FRAMES      5
 #define SMOOTH_ALPHA      0.6f
 #define FRAME_PERIOD_S    0.1f   // must match the frame period in frameCfg above
+#define STALL_FRAMES      3
+#define MAX_UNCONFIRMED_FRAMES 10   // 1 s at 10 Hz
 #define MAX_POINTS        256
 
 static const uint8_t MAGIC_WORD[8] = {0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07};
@@ -161,12 +184,20 @@ static uint16_t trackFrames = 0;      // frames since the track started (incl. g
 static uint16_t approachHits = 0;     // frames on this track where the cluster was approaching
 static uint8_t  missStreak = 0;       // consecutive frames with no target
 static uint8_t  awayStreak = 0;       // consecutive frames with the cluster moving away
+static uint8_t  stallStreak = 0;      // consecutive frames the cluster was NOT approaching
 static float    smoothDist = 0.0f;    // EMA of the target's distance
 static float    startDist = 0.0f;     // smoothed distance when the track started
 static float    minDist = 0.0f;       // closest smoothed distance seen on this track
 static float    lastDist = 0.0f;      // raw cluster distance on the last frame it was seen
 static float    lastVel = 0.0f;       // raw cluster velocity on the last frame it was seen
 static VehicleThreat lastGood = {999.0f, 0.0f, 0.0f, false};
+// What the tracker did this frame, for the debug log ("" = nothing special):
+//   start      new track                       new_target  cluster too far from the prediction
+//   reset_away moving away for AWAY_FRAMES     reset_backoff  distance grew by MAX_BACKOFF_M
+//   reset_gap  lost for more than GAP_FRAMES   alert_end   lost for CLEAR_FRAMES while alerting
+//   stall      unconfirmed, not approaching    stuck       unconfirmed for MAX_UNCONFIRMED_FRAMES
+//   confirmed  became a threat this frame
+static const char* trackEvent = "";
 
 // Where the tracked car should be this frame: last seen distance moved by its velocity
 // over the frames since then (missStreak misses + this one).
@@ -182,6 +213,7 @@ static void resetTrack() {
     approachHits = 0;
     missStreak = 0;
     awayStreak = 0;
+    stallStreak = 0;
 }
 
 static void startTrack(const Cluster& c) {
@@ -196,6 +228,7 @@ static void startTrack(const Cluster& c) {
 // Takes this frame's target cluster, returns what should actually be reported.
 static VehicleThreat confirmThreat(const Cluster& c) {
     VehicleThreat none = {999.0f, 0.0f, 0.0f, false};
+    trackEvent = "";
 
     if (!c.found) {
         if (!tracking) return none;
@@ -204,14 +237,19 @@ static VehicleThreat confirmThreat(const Cluster& c) {
         if (confirmed) {
             if (missStreak < CLEAR_FRAMES) return lastGood;   // ride through short dropouts
             resetTrack();
+            trackEvent = "alert_end";
             return none;
         }
-        if (missStreak > GAP_FRAMES) resetTrack();            // stopped moving: forget it
+        if (missStreak > GAP_FRAMES) {                         // stopped moving: forget it
+            resetTrack();
+            trackEvent = "reset_gap";
+        }
         return none;
     }
 
     if (!tracking || fabsf(c.dist - predictedDist()) > CLUSTER_GATE_M * (missStreak + 1)) {
         // nothing tracked yet, or a different object: start over (drops any alert)
+        trackEvent = tracking ? "new_target" : "start";
         startTrack(c);
         return none;
     }
@@ -224,9 +262,11 @@ static VehicleThreat confirmThreat(const Cluster& c) {
     if (smoothDist < minDist) minDist = smoothDist;
     if (c.vel < MIN_APPROACH_VEL_MS) approachHits++;
     awayStreak = (c.vel > AWAY_VEL_MS) ? awayStreak + 1 : 0;
+    stallStreak = (c.vel < MIN_APPROACH_VEL_MS) ? 0 : stallStreak + 1;
 
     // walking away (by velocity or by distance) -> not an approach: start over
     if (awayStreak >= AWAY_FRAMES || smoothDist > minDist + MAX_BACKOFF_M) {
+        trackEvent = (awayStreak >= AWAY_FRAMES) ? "reset_away" : "reset_backoff";
         startTrack(c);
         return none;
     }
@@ -236,8 +276,16 @@ static VehicleThreat confirmThreat(const Cluster& c) {
     if (!confirmed && trackFrames >= APPROACH_FRAMES && approachHits >= MIN_APPROACH_HITS &&
         closed >= MIN_CLOSED_M && avgSpeed >= MIN_AVG_SPEED_MS) {
         confirmed = true;
+        trackEvent = "confirmed";
     }
-    if (!confirmed) return none;
+    if (!confirmed) {
+        // not getting anywhere: let go, so the next frame can pick a different target
+        if (stallStreak >= STALL_FRAMES || trackFrames >= MAX_UNCONFIRMED_FRAMES) {
+            trackEvent = (stallStreak >= STALL_FRAMES) ? "stall" : "stuck";
+            resetTrack();
+        }
+        return none;
+    }
 
     lastGood.distance_m = smoothDist;
     lastGood.approach_angle_deg = c.angleDeg;
@@ -400,6 +448,10 @@ void processRadarPacket(const uint8_t* data, size_t length) {
         float cosT = (pd[k] > 0.01f) ? py[k] / pd[k] : 0.0f;
         if (cosT >= 0.5f) bgRatio[nb++] = pv[k] / cosT;   // within +-60 deg of straight back
     }
+    uint32_t nAll = n;                       // debug log: points in the detection zone
+    float farAll = -1.0f;
+    for (uint32_t k = 0; k < n; k++) if (pd[k] > farAll) farAll = pd[k];
+
     float vBg = 0.0f;
     if (nb >= MIN_BG_POINTS) {
         std::nth_element(bgRatio, bgRatio + nb / 2, bgRatio + nb);
@@ -417,15 +469,30 @@ void processRadarPacket(const uint8_t* data, size_t length) {
     }
     n = moving;
 
-    // Pick the cluster centre: where the tracked car should be now, or else the closest
-    // approaching point.
+    // debug log: nearest approaching moving point, farthest moving point
+    float nearAppD = -1.0f, nearAppV = 0.0f, farMovD = -1.0f, farMovV = 0.0f;
+    for (uint32_t k = 0; k < n; k++) {
+        if (pv[k] < MIN_APPROACH_VEL_MS && (nearAppD < 0.0f || pd[k] < nearAppD)) {
+            nearAppD = pd[k]; nearAppV = pv[k];
+        }
+        if (pd[k] > farMovD) { farMovD = pd[k]; farMovV = pv[k]; }
+    }
+
+    // Pick the cluster centre: where the tracked car should be now, or else the FASTEST
+    // approaching point beyond NEAR_IGNORE_M (a car closing in beats anything small moving
+    // near the radar; ties go to the closer point).
     Cluster c = {false, 0.0f, 0.0f, 0.0f};
     float seed = -1.0f;
     if (tracking) {
         seed = predictedDist();
     } else {
+        float seedVel = 0.0f;
         for (uint32_t k = 0; k < n; k++) {
-            if (pv[k] < MIN_APPROACH_VEL_MS && (seed < 0.0f || pd[k] < seed)) seed = pd[k];
+            if (pd[k] < NEAR_IGNORE_M || pv[k] >= MIN_APPROACH_VEL_MS) continue;
+            if (seed < 0.0f || pv[k] < seedVel || (pv[k] == seedVel && pd[k] < seed)) {
+                seed = pd[k];
+                seedVel = pv[k];
+            }
         }
     }
     if (seed >= 0.0f) {
@@ -448,6 +515,19 @@ void processRadarPacket(const uint8_t* data, size_t length) {
 
     // only report a target that has been continuously approaching (see approach filter above)
     VehicleThreat primaryThreat = confirmThreat(c);
+
+#ifdef RADAR_DEBUG_LOG
+    // One line per frame; bridge.py turns these into a CSV (column names are in bridge.py).
+    DBG_OUT.printf("DBG,%lu,%lu,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.1f,"
+                   "%d,%u,%u,%u,%.2f,%.2f,%d,%.2f,%s\n",
+                   (unsigned long)header.frameNumber, (unsigned long)nAll, (unsigned long)n,
+                   farAll, vBg, nearAppD, nearAppV, farMovD, farMovV,
+                   c.found ? 1 : 0, c.found ? c.dist : -1.0f, c.vel, c.angleDeg,
+                   tracking ? 1 : 0, (unsigned)trackFrames, (unsigned)approachHits,
+                   (unsigned)missStreak, tracking ? smoothDist : -1.0f,
+                   tracking ? startDist - smoothDist : 0.0f, confirmed ? 1 : 0,
+                   primaryThreat.isValid ? primaryThreat.distance_m : -1.0f, trackEvent);
+#endif
 
     // FIX: Restructured this entire block so xQueueSend happens unconditionally
     if (primaryThreat.isValid) {
@@ -529,6 +609,10 @@ void receiveRadarByte(uint8_t value) {
 // ---------------------------------------------------------
 #define RADAR_OFF_DELAY_MS 15000
 
+// RADAR_ALWAYS_ON: for testing without the HUD. The radar starts right after the ESP boots and
+// never stops, whether or not the HUD is connected. Comment it out to go back to radar-follows-HUD.
+// #define RADAR_ALWAYS_ON
+
 static bool radarRunning = false;
 static bool hudSeen = false;        // HUD connected at least once since the last stop
 static uint32_t lastHudMs = 0;      // millis() when the HUD was last seen connected
@@ -539,7 +623,11 @@ static void updateRadarPower() {
         hudSeen = true;
         lastHudMs = now;
     }
+#ifdef RADAR_ALWAYS_ON
+    bool wanted = true;
+#else
     bool wanted = hudSeen && (now - lastHudMs < RADAR_OFF_DELAY_MS);
+#endif
 
     if (wanted && !radarRunning) {
         Serial.println("[RADAR] HUD connected: starting radar");
