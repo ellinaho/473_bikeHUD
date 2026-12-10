@@ -208,8 +208,12 @@ def format_clock(dt) -> str:
 
 
 class SixVisionDisplay:
-    def __init__(self, width: int = 0, height: int = 0, fullscreen: bool = True, fps: int = 30):
+    def __init__(self, width: int = 0, height: int = 0, fullscreen: bool = True, fps: int = 30,
+                 mirror: bool = False):
         # width/height of 0 means "use the current screen resolution" when fullscreen
+        # mirror: flip every frame horizontally AND vertically, for the HUD optics (the picture
+        # is seen as a reflection). main.py turns it on for the real display, off for --web.
+        self.mirror = mirror
         self.width = width
         self.height = height
         self.fullscreen = fullscreen
@@ -321,8 +325,7 @@ class SixVisionDisplay:
         # logo, bottom-centre
         s.blit(self.logo, self.logo.get_rect(center=(W / 2, H * 0.92)))
 
-        pygame.display.flip()
-        self.clock.tick(self.fps)
+        self._present()
 
     # ---------- layout helpers ----------
 
@@ -480,6 +483,12 @@ class SixVisionDisplay:
                 s.blit(font.render(text, True, color), (x, y))
                 y += font.get_linesize()
 
+        self._present()
+
+    def _present(self):
+        """Show the finished frame (mirrored first if self.mirror) and keep the loop's pace."""
+        if self.mirror:
+            self.screen.blit(pygame.transform.flip(self.screen, True, True), (0, 0))
         pygame.display.flip()
         self.clock.tick(self.fps)
 
