@@ -4,7 +4,7 @@
 3. Translate raw events to encoder actions (click, scroll) with get_encoder_action()
 4. Update HUD mode based on encoder scroll with update_HUD_mode() (mode 1 -> mode 2, etc)
 5. Handle click actions with handle_clicks() (short press = small/big, long press = debug screen,
-   hold for quit_hold_s (3 s) = quit the HUD, back to hud_launcher.py)
+   hold for quit_hold_s (3 s) = quit the HUD; hud_launcher.py restarts it in the other mode)
 6. Clear unread events in buffer with clear_buff()
 
 """

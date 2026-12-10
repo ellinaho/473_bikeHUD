@@ -1,4 +1,5 @@
 import os
+import signal
 import sys
 import threading
 import queue
@@ -17,6 +18,10 @@ from demo_ride import DemoRide
 import web_view
 
 WORKER_RESTART_S = 2.0     # pause before restarting a worker thread that crashed or gave up
+# Exit code when the HUD quits because the button was held 3 s: hud_launcher.py then restarts it
+# in the other mode (--demo on HDMI <-> --web). Any other exit sends the launcher back
+# to waiting for a long press.
+QUIT_EXIT_CODE = 3
 CLOCK_RETRY_S = 60.0       # if setting the system clock fails, wait this long before trying again
 
 # --- Global State Struct ---
@@ -112,7 +117,14 @@ def start_worker(name, target, *args):
     threading.Thread(target=supervised, args=(name, target, *args), daemon=True, name=name).start()
 
 # --- Main Engine ---
+def _on_sigterm(_signum, _frame):
+    # systemctl stop (of hud_launcher / bikehud) sends SIGTERM: shut down like Ctrl+C, so the
+    # finally block below still closes the display and drops the ESP's BLE link (radar off).
+    raise KeyboardInterrupt
+
+
 def main():
+    signal.signal(signal.SIGTERM, _on_sigterm)
     event_queue = queue.PriorityQueue()
     state = HUDState()
 
@@ -121,8 +133,9 @@ def main():
     # --web: no window at all; view the HUD in a browser at http://<pi-address>:8000
     web = "--web" in sys.argv
     # --demo: speed and trip distance follow the phone's simulated ride instead of the GPS
-    # (for the expo, where nobody actually rides). Works with or without --web.
-    if "--demo" in sys.argv:
+    # (for the expo, where nobody actually rides). --web always does this too: the browser view
+    # is only used for the expo demo.
+    if "--demo" in sys.argv or web:
         state.demo = DemoRide()
         print("[DEMO] speed/trip come from the phone's nav simulation, not GPS")
     if web:
@@ -217,6 +230,9 @@ def main():
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+    if quit_requested:
+        sys.exit(QUIT_EXIT_CODE)
 
 if __name__ == "__main__":
     main()

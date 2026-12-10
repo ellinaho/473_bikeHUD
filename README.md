@@ -37,9 +37,8 @@ Then in the same directory, run any of the following:
 ```bash
 cd ~/473_bikeHUD/pi_integration
 ./run_hud.sh                      # the full HUD on the HDMI display. Ctrl+C to stop.
-./run_hud.sh --web                # no HDMI: view it at http://100.120.125.120:8000
+./run_hud.sh --web                # no HDMI: view it at http://100.120.125.120:8000 (speed/trip simulated, like --demo)
 ./run_hud.sh --demo               # expo demo: speed/trip follow the phone app's simulated ride
-./run_hud.sh --web --demo         # both
 ```
 
 ## Navigation

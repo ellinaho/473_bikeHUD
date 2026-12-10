@@ -2,13 +2,19 @@
 Starts the HUD (run_hud.sh) when the encoder button is held down.
 
 Runs at boot in place of the HUD (systemd/hud_launcher.service): the Pi boots to a dark screen,
-and holding the knob's button for HOLD_S seconds runs ./run_hud.sh (no options). Inside the HUD,
-holding the button for 3 s quits it (see encoder.py); the HUD also exits on ESC or a crash.
-Either way the launcher then goes back to waiting for the next long press.
+and holding the knob's button for HOLD_S seconds runs ./run_hud.sh in the first of MODES (expo
+demo on HDMI). Inside the HUD, holding the button for 3 s quits it (see encoder.py) and the
+launcher right away starts it again in the next mode, so each 3 s hold switches
+--demo (HDMI)  <->  --web (browser at http://<pi-address>:8000, HDMI stays dark).
+If the HUD exits any other way (ESC, crash) the launcher goes back to waiting for a long press,
+which starts the same mode again.
+To turn everything off: systemctl --user stop hud_launcher (the radar stops too, see below).
 
 Radar power: the ESP only runs the radar while the HUD is connected to it over BLE, and stops it
 ~15 s after the link drops. BlueZ can keep that link open after the HUD process is gone (e.g. after
-a crash), so the launcher disconnects the ESP explicitly every time the HUD exits.
+a crash), so the launcher disconnects the ESP explicitly whenever it stops running the HUD:
+when the HUD exits (except to switch modes: the ESP's 15 s grace covers the restart, so the
+radar keeps running) and when systemd stops the launcher (SIGTERM, handled like Ctrl+C).
 
 The launcher only watches the button while the HUD is NOT running. It closes the button device
 before starting the HUD and reopens it afterwards, so presses meant for the HUD (long press =
@@ -19,6 +25,7 @@ Usage (by hand, with the boot service stopped):
 """
 import os
 import select
+import signal
 import subprocess
 import time
 
@@ -32,6 +39,10 @@ RETRY_S = 5.0          # wait between attempts to find the button (e.g. right af
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN_HUD = os.path.join(HERE, "run_hud.sh")
+
+# The modes a 3 s hold cycles through (arguments for run_hud.sh)
+MODES = [["--demo"], ["--web"]]   # (--web always uses the simulated ride, like --demo)
+QUIT_EXIT_CODE = 3   # main.py exits with this when the button was held 3 s (switch modes)
 
 
 def open_button():
@@ -76,27 +87,44 @@ def disconnect_esp():
         print(f"[LAUNCHER] could not disconnect the ESP: {e}", flush=True)
 
 
-def main():
-    while True:
-        dev = open_button()
-        print(f"[LAUNCHER] hold the button for {HOLD_S}s to start the HUD", flush=True)
-        try:
-            wait_for_long_press(dev)
-        finally:
-            dev.close()   # the HUD's encoder thread owns the button from here on
+def _on_sigterm(_signum, _frame):
+    # systemctl stop: unwind like Ctrl+C, so main() can stop the HUD and drop the ESP link
+    raise KeyboardInterrupt
 
-        print(f"[LAUNCHER] long press: starting {RUN_HUD}", flush=True)
+
+def main():
+    mode = 0   # index into MODES of the mode to run
+    switching = False   # the HUD just quit with a 3 s hold: start the next mode right away
+    while True:
+        if not switching:
+            dev = open_button()
+            print(f"[LAUNCHER] hold the button for {HOLD_S}s to start the HUD", flush=True)
+            try:
+                wait_for_long_press(dev)
+            finally:
+                dev.close()   # the HUD's encoder thread owns the button from here on
+
+        args = MODES[mode]
+        print(f"[LAUNCHER] starting {RUN_HUD} {' '.join(args)}", flush=True)
         try:
-            code = subprocess.call([RUN_HUD])
+            # (on Ctrl+C / SIGTERM, subprocess.call kills the HUD before re-raising)
+            code = subprocess.call([RUN_HUD, *args])
             print(f"[LAUNCHER] HUD exited with code {code}", flush=True)
         except OSError as e:
             print(f"[LAUNCHER] could not start the HUD: {e}", flush=True)
-        disconnect_esp()
-        time.sleep(1.0)   # let the HUD release the display/BLE before listening again
+            code = None
+        switching = code == QUIT_EXIT_CODE
+        if switching:
+            mode = (mode + 1) % len(MODES)
+        else:
+            disconnect_esp()
+        time.sleep(1.0)   # let the HUD release the display/BLE before starting/listening again
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         main()
     except KeyboardInterrupt:
         print("\n[LAUNCHER] stopped", flush=True)
+        disconnect_esp()   # radar off ~15 s later
