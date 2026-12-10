@@ -128,8 +128,8 @@ def main():
     if web:
         os.environ["SDL_VIDEODRIVER"] = "dummy"
         web_view.start()
-    # The real HUD (no flag, or --demo) is seen as a reflection, so every frame is flipped
-    # horizontally and vertically. The --web view is for people looking at a browser: not flipped.
+    # The real HUD (no flag, or --demo) is flipped vertically (upside down) for the HUD optics.
+    # The --web view is for people looking at a browser: not flipped.
     mirror = not web
     if web or "--window" in sys.argv:
         display = SixVisionDisplay(width=640, height=360, fullscreen=False, mirror=mirror)
