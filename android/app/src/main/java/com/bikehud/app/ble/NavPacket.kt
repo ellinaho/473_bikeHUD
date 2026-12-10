@@ -4,7 +4,8 @@ import java.util.UUID
 
 /**
  * Nav packet format sent to the helmet, must match pi_integration/phone_packet.py on the Pi.
- * Layout (little endian): version u8, turn u8, dist_m u16, remaining_m u16, name_len u8, name UTF-8
+ * Layout (little endian): version u8, turn u8, dist_m u16, remaining_m u16, name_len u8, name UTF-8,
+ * then optional speed_cms u16 (phone GPS speed in cm/s). Older Pi code ignores the extra 2 bytes.
  */
 object NavPacket {
     val SERVICE_UUID: UUID = UUID.fromString("e92011aa-4b4e-452d-ba3a-33271a383755")
@@ -13,6 +14,7 @@ object NavPacket {
     const val VERSION = 1
     const val HEADER_SIZE = 7
     const val MAX_NAME_BYTES = 40
+    const val SPEED_SIZE = 2
 
     // turn types, only add new ones at the end or the numbers shift and the pi gets confused
     const val TURN_NONE = 0
@@ -55,13 +57,17 @@ object NavPacket {
     /**
      * - builds a packet, distances get clamped to 0-65535 (uint16)
      * - street name gets cut to maxNameBytes without breaking a utf-8 char
+     * - speedCms (phone GPS speed, cm/s) is added after the name, left out if null
      */
-    fun pack(turn: Int, dist: Int, street: String, remaining: Int = 0, maxNameBytes: Int = MAX_NAME_BYTES): ByteArray {
+    fun pack(
+        turn: Int, dist: Int, street: String, remaining: Int = 0,
+        maxNameBytes: Int = MAX_NAME_BYTES, speedCms: Int? = null,
+    ): ByteArray {
         val name = truncateUtf8(street, maxNameBytes.coerceIn(0, MAX_NAME_BYTES))
         val d = dist.coerceIn(0, 0xFFFF)
         val r = remaining.coerceIn(0, 0xFFFF)
 
-        val out = ByteArray(HEADER_SIZE + name.size)
+        val out = ByteArray(HEADER_SIZE + name.size + if (speedCms != null) SPEED_SIZE else 0)
         out[0] = VERSION.toByte()
         out[1] = turn.toByte()
         out[2] = (d and 0xFF).toByte()
@@ -70,6 +76,11 @@ object NavPacket {
         out[5] = (r shr 8).toByte()
         out[6] = name.size.toByte()
         name.copyInto(out, HEADER_SIZE)
+        if (speedCms != null) {
+            val s = speedCms.coerceIn(0, 0xFFFF)
+            out[HEADER_SIZE + name.size] = (s and 0xFF).toByte()
+            out[HEADER_SIZE + name.size + 1] = (s shr 8).toByte()
+        }
         return out
     }
 

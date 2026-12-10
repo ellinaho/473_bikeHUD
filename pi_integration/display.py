@@ -86,6 +86,7 @@ RADAR_STALE_S = 0.5
 # this long, that worker is stuck or restarting: stop showing its old values as if they were live.
 GPS_STALE_S = 3.0
 NAV_STALE_S = 3.0
+PHONE_SPEED_STALE_S = 3.0
 
 # CPU saving: only redraw when something on screen changed. The data changes far slower than the
 # 30 fps loop (speed/nav ~1 Hz, radar ~10 Hz, clock 1/min), and the last frame simply stays on
@@ -563,11 +564,21 @@ def build_debug_cols(state):
         nav.append((f"valid: {'YES' if n.valid else 'NO'}", GREEN if n.valid else RED, T))
         nav.append((f"{TURN_NAMES.get(n.turn, n.turn)} in {format_imperial(n.dist)}", WHITE, T))
         nav.append((f"'{n.street}'", WHITE, T))
+        ps = phone_speed(state)
+        nav.append((f"phone speed: {'--' if ps is None else f'{ps * MPS_TO_MPH:.1f} mph'}", WHITE, T))
         nav.append((f"last update: {_age(n.last_update)}", LIGHT_GREY, T))
     if getattr(state, "demo", None):
         nav.append((f"DEMO: {state.demo.speed_mph()} mph   trip {state.demo.trip_mi():.2f} mi", GREEN, T))
 
     return [gps + ble, radar + nav]
+
+def phone_speed(state):
+    """Phone GPS speed in m/s, or None if the app isn't sending it or it's old."""
+    n = getattr(state, "nav", None)
+    s = getattr(n, "speed_mps", None)
+    if s is None or time.monotonic() - getattr(n, "last_update", 0.0) > PHONE_SPEED_STALE_S:
+        return None
+    return s
 
 def update_display_data(state=None):
     """Function that runs every 1/30 seconds and updates the display data.
@@ -598,6 +609,10 @@ def update_display_data(state=None):
         elif gps_fresh and state.gps and getattr(state.gps, "valid", False):
             speed_kph = float(getattr(state.gps, "speed", 0.0))
             DISPLAY_DATA["speed"] = max(0, round(speed_kph * KPH_TO_MPH))
+            DISPLAY_DATA["units"] = "mph"
+        elif phone_speed(state) is not None:
+            # no GPS fix on the Pi, use the phone's GPS speed
+            DISPLAY_DATA["speed"] = max(0, round(phone_speed(state) * MPS_TO_MPH))
             DISPLAY_DATA["units"] = "mph"
         else:
             DISPLAY_DATA["speed"] = 0

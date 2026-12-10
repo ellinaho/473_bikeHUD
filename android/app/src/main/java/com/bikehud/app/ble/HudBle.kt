@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,6 +80,10 @@ class HudBle(context: Context) {
     // last nav packet the app sent, re-sent as the heartbeat and right after every (re)connect
     private data class Cue(val turn: Int, val dist: Int, val street: String, val remaining: Int)
     private var lastCue = Cue(NavPacket.TURN_NONE, 0, "", 0)
+
+    // phone GPS speed (PhoneSpeed), added to every packet while it's fresh
+    private var speedCms: Int? = null
+    private var speedAtMs = 0L
 
     val savedAddress: String? get() = prefs.getString(KEY_ADDRESS, null)
 
@@ -139,11 +144,28 @@ class HudBle(context: Context) {
         return writeCue(lastCue)
     }
 
+    /**
+     * - new phone GPS speed (m/s), sent right away with the last nav cue
+     * - null = no speed (feature off), packets go back to the old format
+     */
+    fun sendSpeed(mps: Float?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { sendSpeed(mps) }
+            return
+        }
+        speedCms = mps?.let { Math.round(it * 100) }
+        speedAtMs = SystemClock.elapsedRealtime()
+        writeCue(lastCue)
+    }
+
     private fun writeCue(cue: Cue): Boolean {
         val g = gatt ?: return false
         val c = navChar ?: return false
-        val maxName = mtu - ATT_OVERHEAD - NavPacket.HEADER_SIZE
-        val packet = NavPacket.pack(cue.turn, cue.dist, cue.street, cue.remaining, maxName)
+        // old speed (GPS lost) isn't sent, so the Pi stops using it
+        val speed = speedCms?.takeIf { SystemClock.elapsedRealtime() - speedAtMs < SPEED_STALE_MS }
+        val speedBytes = if (speed != null) NavPacket.SPEED_SIZE else 0
+        val maxName = mtu - ATT_OVERHEAD - NavPacket.HEADER_SIZE - speedBytes
+        val packet = NavPacket.pack(cue.turn, cue.dist, cue.street, cue.remaining, maxName, speed)
 
         val ok = if (Build.VERSION.SDK_INT >= 33) {
             g.writeCharacteristic(c, packet, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
@@ -390,5 +412,6 @@ class HudBle(context: Context) {
         private const val MAX_RETRY_MS = 60_000L          // backoff cap (scans cost battery)
         private const val SETUP_TIMEOUT_MS = 15_000L      // connected -> MTU + services must finish in this
         private const val MAX_WRITE_FAILURES = 3          // failed writes in a row -> treat link as broken
+        private const val SPEED_STALE_MS = 3_000L         // no new GPS speed this long -> stop sending it
     }
 }

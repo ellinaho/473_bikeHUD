@@ -1,12 +1,14 @@
 package com.bikehud.app.nav
 
 import android.app.Activity
+import android.location.Location
 import android.util.Log
 import com.bikehud.app.BikeHudApp
 import com.bikehud.app.ble.NavPacket
 import com.google.android.libraries.navigation.AudioGuidanceSettings
 import com.google.android.libraries.navigation.NavigationApi
 import com.google.android.libraries.navigation.Navigator
+import com.google.android.libraries.navigation.RoadSnappedLocationProvider
 import com.google.android.libraries.navigation.RoutingOptions
 import com.google.android.libraries.navigation.SimulationOptions
 import com.google.android.libraries.navigation.Waypoint
@@ -35,6 +37,11 @@ class NavSession(private val activity: Activity) {
     private var navigator: Navigator? = null
     private var voiceOn = false
 
+    // nav SDK locations (real or simulated ride) -> phone speed for the helmet
+    private val locationListener = RoadSnappedLocationProvider.LocationListener { loc: Location ->
+        app.speed.onLocation(loc, fromNav = true)
+    }
+
     // first time this pops up google's terms dialog. location permission has to be granted already
     fun init() {
         if (navigator != null) return
@@ -43,6 +50,7 @@ class NavSession(private val activity: Activity) {
                 navigator = nav
                 nav.registerServiceForNavUpdates(activity.packageName, NavUpdatesService::class.java.name, 0)
                 nav.addArrivalListener { onArrived() }
+                NavigationApi.getRoadSnappedLocationProvider(activity.application)?.addLocationListener(locationListener)
                 applyAudio(nav)
                 _phase.value = Phase.READY
             }
@@ -122,6 +130,7 @@ class NavSession(private val activity: Activity) {
     }
 
     fun cleanup() {
+        NavigationApi.getRoadSnappedLocationProvider(activity.application)?.removeLocationListener(locationListener)
         navigator?.let {
             it.stopGuidance()
             it.unregisterServiceForNavUpdates()

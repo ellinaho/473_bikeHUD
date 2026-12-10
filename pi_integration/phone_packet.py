@@ -16,6 +16,8 @@ PACKET_VERSION = 1
 HEADER_FMT = "<BBHHB"   #version, turn, dist_m, remaining_m, name_len (little endian)
 HEADER_SIZE = struct.calcsize(HEADER_FMT)   #7 bytes
 MAX_NAME_BYTES = 40     #app truncates street name to this many UTF-8 bytes
+SPEED_FMT = "<H"        #optional, after the name: phone GPS speed in cm/s
+SPEED_SIZE = struct.calcsize(SPEED_FMT)
 
 STALE_TIMEOUT = 5.0     #no packet for this long -> nav data invalid
 
@@ -63,25 +65,30 @@ TURN_NAMES = {
 
 
 class NavData:
-    def __init__(self, turn=TURN_NONE, dist=0, remaining=0, street="", valid=False):
+    def __init__(self, turn=TURN_NONE, dist=0, remaining=0, street="", valid=False, speed_mps=None):
         self.turn = turn            #turn type, one of TURN_*
         self.dist = dist            #distance to the turn (m)
         self.remaining = remaining  #distance left on the route (m), 0 if app doesn't send it
         self.street = street        #street name to turn onto
         self.valid = valid          #true if a good packet came in within STALE_TIMEOUT
+        self.speed_mps = speed_mps  #phone GPS speed (m/s), None if the app didn't send one
         self.last_update = 0.0      #time.monotonic() of last good packet
 
 
-def pack_nav(turn: int, dist: int, street: str, remaining: int = 0) -> bytes:
+def pack_nav(turn: int, dist: int, street: str, remaining: int = 0, speed_mps: float | None = None) -> bytes:
     """
     - builds a packet, reference for the app side + used for testing
     - distances are clamped to 0..65535 m (uint16)
     - street name is cut to MAX_NAME_BYTES without splitting a UTF-8 character
+    - speed_mps (phone GPS speed) goes after the name as cm/s, left out if None
     """
     name = street.encode("utf-8")[:MAX_NAME_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
     dist = max(0, min(int(dist), 0xFFFF))
     remaining = max(0, min(int(remaining), 0xFFFF))
-    return struct.pack(HEADER_FMT, PACKET_VERSION, turn, dist, remaining, len(name)) + name
+    out = struct.pack(HEADER_FMT, PACKET_VERSION, turn, dist, remaining, len(name)) + name
+    if speed_mps is not None:
+        out += struct.pack(SPEED_FMT, max(0, min(round(speed_mps * 100), 0xFFFF)))
+    return out
 
 
 def unpack_nav(data: bytes) -> NavData | None:
@@ -95,7 +102,11 @@ def unpack_nav(data: bytes) -> NavData | None:
     if version != PACKET_VERSION or len(data) < HEADER_SIZE + name_len:
         return None
     street = bytes(data[HEADER_SIZE:HEADER_SIZE + name_len]).decode("utf-8", errors="replace")
-    return NavData(turn, dist, remaining, street, valid=True)
+    speed = None
+    end = HEADER_SIZE + name_len
+    if len(data) >= end + SPEED_SIZE:
+        speed = struct.unpack_from(SPEED_FMT, data, end)[0] / 100
+    return NavData(turn, dist, remaining, street, valid=True, speed_mps=speed)
 
 
 def format_imperial(meters: int) -> str:

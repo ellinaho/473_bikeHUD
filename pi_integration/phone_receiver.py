@@ -22,6 +22,7 @@ class PhoneReceiver:
     def __init__(self):
         self.nav = NavData()    #most recent nav data, returned by get_nav
         self.server = None
+        self.on_packet = None   #optional callback(nav), called on every good packet
 
     async def start(self):
         """
@@ -57,6 +58,8 @@ class PhoneReceiver:
             return
         nav.last_update = time.monotonic()
         self.nav = nav
+        if self.on_packet:
+            self.on_packet(nav)
 
     def on_read(self, characteristic: BlessGATTCharacteristic, **kwargs):
         return characteristic.value

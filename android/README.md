@@ -21,7 +21,7 @@ The Pi is the peripheral (server), the phone is the central (client).
 
 ## Packet Format
 
-Little endian. 7 byte header + street name.
+Little endian. 7 byte header + street name + optional speed.
 
 | Offset | Size | Type | Field |
 |---|---|---|---|
@@ -31,8 +31,9 @@ Little endian. 7 byte header + street name.
 | 4 | 2 | uint16 | remaining route distance (m), `0` if not used |
 | 6 | 1 | uint8 | street name length N (bytes) |
 | 7 | N | UTF-8 | street name, max 40 bytes, don't split a character |
+| 7+N | 2 | uint16 | optional: phone GPS speed (cm/s), left out if speed is off |
 
-Max packet size is 47 bytes. iOS negotiates a large enough MTU automatically. On Android, request a larger MTU (e.g. 64+) after connecting, since the default only fits 20 bytes.
+Max packet size is 49 bytes. The Pi uses the phone speed only when its own GPS has no fix, and sends are made on every phone GPS fix (about 1 Hz) while the Speed toggle is on. iOS negotiates a large enough MTU automatically. On Android, request a larger MTU (e.g. 64+) after connecting, since the default only fits 20 bytes.
 
 ### Turn Types
 

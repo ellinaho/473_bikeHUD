@@ -15,6 +15,13 @@ class NavPacketTest {
     }
 
     @Test
+    fun speedGoesAfterName() {
+        // 5.25 m/s = 525 cm/s = 0x020D
+        val p = NavPacket.pack(NavPacket.TURN_LEFT, 150, "State St", 1200, speedCms = 525)
+        assertArrayEquals(hex("01 02 96 00 B0 04 08 53 74 61 74 65 20 53 74 0D 02"), p)
+    }
+
+    @Test
     fun clampsDistances() {
         val p = NavPacket.pack(NavPacket.TURN_RIGHT, 99999, "", -5)
         assertEquals(0xFF.toByte(), p[2])

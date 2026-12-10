@@ -282,6 +282,8 @@ class BLEWatchdog:
                 try:
                     gen = self.stack_gen
                     rx = PhoneReceiver()
+                    # post each packet right away so phone speed isn't held up by the poll
+                    rx.on_packet = lambda nav: post(self.q, 2, "nav", nav)
                     await asyncio.wait_for(rx.start(), 10.0)
                     log("NAV", "advertising, waiting for phone")
                 except Exception as e:

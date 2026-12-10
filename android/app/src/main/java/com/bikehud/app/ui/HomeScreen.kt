@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.bikehud.app.BikeHudApp
 import com.bikehud.app.R
 import com.bikehud.app.ble.HudBle
 import com.bikehud.app.ble.NavPacket
@@ -87,6 +88,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+private const val MPS_TO_MPH = 2.23694f
+
 private val startupPermissions = buildList {
     add(Manifest.permission.ACCESS_FINE_LOCATION)
     if (Build.VERSION.SDK_INT >= 31) {
@@ -110,6 +113,9 @@ fun HomeScreen(ble: HudBle, nav: NavSession, lifecycle: Lifecycle, modifier: Mod
     val phase by nav.phase.collectAsState()
     val navMessage by nav.message.collectAsState()
     val cue by HudFeed.cue.collectAsState()
+    val phoneSpeed = (context.applicationContext as BikeHudApp).speed
+    val speedOn by phoneSpeed.on.collectAsState()
+    val speedMps by phoneSpeed.mps.collectAsState()
 
     var address by remember { mutableStateOf("") }
     var place by remember { mutableStateOf<Place?>(null) }
@@ -236,6 +242,16 @@ fun HomeScreen(ble: HudBle, nav: NavSession, lifecycle: Lifecycle, modifier: Mod
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Toggle("Simulate", R.drawable.ic_science, simulate, enabled = phase == NavSession.Phase.READY) { simulate = it }
             Toggle("Voice", if (voice) R.drawable.ic_volume_up else R.drawable.ic_volume_off, voice) { voice = it; nav.setVoice(it) }
+            // phone GPS speed -> helmet, backup for the Pi's GPS
+            val speedLabel = when {
+                !speedOn -> "Speed"
+                speedMps == null -> "No GPS"
+                else -> "${(speedMps!! * MPS_TO_MPH).roundToInt()} mph"
+            }
+            Toggle(speedLabel, R.drawable.ic_directions_bike, speedOn) { on ->
+                if (!on) phoneSpeed.stop()
+                else if (!phoneSpeed.start()) status = "Location permission is needed for speed"
+            }
             Spacer(Modifier.weight(1f))
             RidesToday(used = DailyCap.MAX_DESTINATIONS_PER_DAY - nav.cap.remaining)
         }
