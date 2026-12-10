@@ -69,12 +69,15 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define TLV_TYPE_POINT_CLOUD 1
 
 // --- detection parameters (EXPO demo) ---
-// Only a corridor straight out from the radar counts: up to MAX_REAR_DIST_M out and
-// MAX_LANE_OFFSET_M to either side. People walking around beside it are ignored, so mark a
-// ~2.4 m wide lane on the floor for visitors to walk down toward the radar.
-#define MIN_REAR_DIST_M    0.00f
-#define MAX_REAR_DIST_M    6.0f
-#define MAX_LANE_OFFSET_M  1.2f   // [TUNE] half-width of the corridor (was 6.0)
+// Everything the radar sees between MIN_DIST_M and MAX_DIST_M (straight-line distance) counts,
+// at any angle (no lane). Several targets are tracked at once and the HUD shows the confirmed
+// one that is closing in FASTEST. Someone walking past sideways barely closes in, so they
+// don't confirm as a threat.
+// [TUNE] MIN_DIST_M: nobody gets closer than ~1.5 ft (0.46 m); anything nearer is the radar's own
+//                    reflection or clutter.
+// [TUNE] MAX_DIST_M: people start walking / running / lunging in from within ~5 m.
+#define MIN_DIST_M         0.35f
+#define MAX_DIST_M         5.5f
 // Left/right as mounted: -1 swaps the radar's left and right (it's mounted so a car on the left
 // read as right), so the angle sent to the HUD matches the rider's left/right. 1 = as the radar reports.
 #define RADAR_X_SIGN       -1.0f
@@ -85,8 +88,8 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // frame rate halves the chirps and processing per second, so the radar board runs cooler.)
 // A single radar point is unreliable for direction: when someone walks AWAY, their swinging
 // arms/legs still produce some points moving toward the radar, and the closest point hops
-// between body parts. So each frame we group all the moving points around the target into
-// one cluster and use the cluster's AVERAGE distance and AVERAGE velocity instead.
+// between body parts. So each frame we group the moving points into clusters (one per person)
+// and use each cluster's MEDIAN distance and AVERAGE velocity instead.
 // Radar on the move (carried by a runner / on the bike): everything static now shows a Doppler
 // velocity too, because the radar itself is moving away from it. Each frame we estimate that
 // "background" speed from the point cloud (most points are ground/walls/trees) and only treat
@@ -96,7 +99,9 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // chaser only counts if they are closing in on the radar, not just running too.
 // [TUNE] MOVING_VEL_MS:   points within this of the background's speed are static and ignored.
 // [TUNE] MIN_BG_POINTS:   fewer usable points than this -> assume the radar is standing still.
-// [TUNE] CLUSTER_GATE_M:  moving points within this distance of the target belong to it (one person).
+// [TUNE] LINK_M:          moving points within this of each other (side to side and front to back)
+//                         are grouped into one cluster (one person).
+// [TUNE] CLUSTER_GATE_M:  a cluster within this distance of where a track should be now continues it.
 // [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (2 = 0.2 s after
 //                         it is first seen; the first frame counts as 1).
 // [TUNE] MIN_APPROACH_HITS: of those frames, how many must have the cluster moving toward the radar.
@@ -104,20 +109,26 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // [TUNE] MIN_AVG_SPEED_MS: average closing speed over the track.
 // [TUNE] AWAY_VEL_MS:     cluster average velocity above this = moving away; AWAY_FRAMES of those resets.
 // [TUNE] MAX_BACKOFF_M:   if the target gets this much farther than its closest point, the track resets.
-// [TUNE] GAP_FRAMES:      frames with no moving target tolerated mid-track.
-// [TUNE] CLEAR_FRAMES:    once alerting, keep the alert through this many missing frames.
-// [TUNE] SMOOTH_ALPHA:    EMA weight for new distance samples (lower = smoother, laggier).
-// [TUNE] NEAR_HOLD_M:     once a threat is confirmed and it's within this distance, keep the alert
-//                         as long as ANY point (moving or not) is still within NEAR_HOLD_GATE_M of
-//                         it. Someone who walks up and stops in front of the radar stays a threat
-//                         until they step away. Points closer than NEAR_MIN_M are ignored (radar
-//                         self-reflection). NEAR_HOLD_MAX_FRAMES caps the hold (10 s), so a table or
-//                         wall next to where someone stopped can't keep the alert on forever.
+// [TUNE] GAP_FRAMES:      frames with no moving target tolerated mid-track (before it confirms).
+// [TUNE] CLEAR_FRAMES:    once confirmed, a track with no points at all for this many frames is
+//                         dropped. Until then the alert stays up with the last distance, so keep
+//                         it short: a held distance goes stale while the person keeps walking.
+// [TUNE] SMOOTH_ALPHA:    EMA weight for new distance / speed samples (lower = smoother, laggier).
+// [TUNE] PRESENCE_GATE_M: someone who slows down or stops stops showing up as MOVING points, but
+//                         still reflects. When a confirmed track has no moving cluster, any point
+//                         (moving or not) within this of its last distance keeps it updated, so the
+//                         distance stays live instead of freezing at the last moving reading.
+// [TUNE] NEAR_HOLD_M:     a confirmed threat that stops within this distance stays a threat while
+//                         it's still there (see PRESENCE_GATE_M), for at most NEAR_HOLD_MAX_FRAMES
+//                         (10 s), so a table or wall where someone stopped can't keep it on forever.
 // [TUNE] STALL_FRAMES:    beyond NEAR_HOLD_M, a confirmed threat that hasn't been approaching for
 //                         this many frames in a row is cleared (someone who stops, or just sways,
-//                         2 m away is no longer a threat). Within NEAR_HOLD_M the near hold applies.
+//                         2 m away is no longer a threat).
+// [TUNE] SWITCH_MARGIN_MS: the HUD only switches to another confirmed target if it is closing at
+//                         least this much faster than the one shown (stops it flipping between two).
 #define MOVING_VEL_MS     0.3f
 #define MIN_BG_POINTS     5
+#define LINK_M            0.5f
 #define CLUSTER_GATE_M    0.8f
 #define APPROACH_FRAMES   2      // was 3: confirm sooner
 #define MIN_APPROACH_HITS 2      // was 3
@@ -128,14 +139,16 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define AWAY_FRAMES       2
 #define MAX_BACKOFF_M     0.5f   // was 0.3: up close a body spans more distance and jitters more
 #define GAP_FRAMES        3
-#define CLEAR_FRAMES      5      // was 3: ride through 1 s of dropouts once alerting
-#define SMOOTH_ALPHA      0.5f
+#define CLEAR_FRAMES      3      // was 5 (1 s of a frozen distance): now 0.4 s, see PRESENCE_GATE_M
+#define SMOOTH_ALPHA      0.6f   // was 0.5 with no speed correction: the distance lagged ~1 frame
 #define FRAME_PERIOD_S    0.2f   // must match the frame period in frameCfg above
+#define PRESENCE_GATE_M   0.5f
 #define NEAR_HOLD_M       0.5f   // only hold the alert for someone within 0.5 m (was 1.5, then 1.0)
-#define NEAR_HOLD_GATE_M  0.5f
-#define NEAR_MIN_M        0.15f
 #define NEAR_HOLD_MAX_FRAMES 50   // 10 s at 5 Hz
 #define STALL_FRAMES      3      // 0.6 s at 5 Hz
+#define SWITCH_MARGIN_MS  0.3f
+#define MAX_TRACKS        4
+#define MAX_CLUSTERS      16
 #define MAX_POINTS        256
 
 static const uint8_t MAGIC_WORD[8] = {0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07};
@@ -170,114 +183,112 @@ static size_t expectedPacketLength = 0;
 static uint8_t syncBuffer[8] = {0};
 static bool collectingPacket = false;
 
-// One frame's target: the cluster of moving points around the person.
+// One frame's cluster: a group of moving points close together (one person).
 struct Cluster {
-    bool  found;
-    float dist;      // average distance of the cluster's points (m)
+    float dist;      // median distance of the cluster's points (m)
     float vel;       // average radial velocity (m/s, negative = toward the radar)
     float angleDeg;  // angle of the cluster's average position
 };
 
-// approach tracker state (persists between frames)
-static bool     tracking = false;     // following a target
-static bool     confirmed = false;    // currently reporting a threat
-static uint16_t trackFrames = 0;      // frames since the track started (incl. gaps)
-static uint16_t approachHits = 0;     // frames on this track where the cluster was approaching
-static uint8_t  missStreak = 0;       // consecutive frames with no target
-static uint8_t  awayStreak = 0;       // consecutive frames with the cluster moving away
-static uint8_t  stallStreak = 0;      // consecutive frames the cluster was NOT approaching
-static float    smoothDist = 0.0f;    // EMA of the target's distance
-static float    startDist = 0.0f;     // smoothed distance when the track started
-static float    minDist = 0.0f;       // closest smoothed distance seen on this track
-static float    lastDist = 0.0f;      // raw cluster distance on the last frame it was seen
-static float    lastVel = 0.0f;       // raw cluster velocity on the last frame it was seen
-static VehicleThreat lastGood = {999.0f, 0.0f, 0.0f, false};
+// One tracked target (persists between frames). Up to MAX_TRACKS at once.
+struct Track {
+    bool     active;
+    bool     confirmed;     // passed the approach filter: a threat
+    uint16_t frames;        // frames since the track started (incl. gaps)
+    uint16_t approachHits;  // frames on this track where the cluster was approaching
+    uint16_t holdFrames;    // frames held stopped within NEAR_HOLD_M
+    uint8_t  miss;          // consecutive frames with no points for it
+    uint8_t  away;          // consecutive frames moving away
+    uint8_t  stall;         // consecutive frames NOT approaching
+    float    smoothDist;    // EMA of the distance
+    float    startDist;     // smoothed distance when the track started
+    float    minDist;       // closest smoothed distance seen on this track
+    float    lastDist;      // raw distance on the last frame it was seen
+    float    lastVel;       // raw velocity on the last frame it was seen
+    float    closing;       // EMA of the closing speed (m/s, positive = toward the radar)
+    float    angleDeg;
+};
 
-// Where the target should be this frame: last seen distance moved by its velocity over the
-// frames since then. A runner at 5 m/s covers 1 m per frame, more than CLUSTER_GATE_M, so the
-// cluster has to be searched around the prediction, not around the lagging smoothed distance.
-static float predictedDist() {
-    float p = lastDist + lastVel * FRAME_PERIOD_S * (missStreak + 1);
+static Track tracks[MAX_TRACKS];
+static int shownTrack = -1;   // the track currently sent to the HUD (-1 = none)
+
+static void resetTracks() {
+    for (int i = 0; i < MAX_TRACKS; i++) tracks[i].active = false;
+    shownTrack = -1;
+}
+
+// Where the track should be this frame: last seen distance moved by its velocity over the
+// frames since then. A runner at 5 m/s covers 1 m per frame, more than CLUSTER_GATE_M, so
+// clusters are matched against the prediction, not the lagging smoothed distance.
+static float predictedDist(const Track& t) {
+    float p = t.lastDist + t.lastVel * FRAME_PERIOD_S * (t.miss + 1);
     return (p > 0.0f) ? p : 0.0f;
 }
 
-static void resetTrack() {
-    tracking = false;
-    confirmed = false;
-    trackFrames = 0;
-    approachHits = 0;
-    missStreak = 0;
-    awayStreak = 0;
-    stallStreak = 0;
+static void startTrack(Track& t, const Cluster& c) {
+    t = Track{};
+    t.active = true;
+    t.frames = 1;
+    t.approachHits = (c.vel < MIN_APPROACH_VEL_MS) ? 1 : 0;
+    t.smoothDist = t.startDist = t.minDist = t.lastDist = c.dist;
+    t.lastVel = c.vel;
+    t.closing = (c.vel < 0.0f) ? -c.vel : 0.0f;
+    t.angleDeg = c.angleDeg;
 }
 
-static void startTrack(const Cluster& c) {
-    resetTrack();
-    tracking = true;
-    trackFrames = 1;
-    approachHits = (c.vel < MIN_APPROACH_VEL_MS) ? 1 : 0;
-    smoothDist = startDist = minDist = lastDist = c.dist;
-    lastVel = c.vel;
-}
+// A cluster continues this track: update it and run the approach filter.
+static void updateTrack(Track& t, const Cluster& c) {
+    // Move the smoothed distance by the measured speed first, then blend in the new reading:
+    // a plain average trails a runner by ~0.3 m, this doesn't lag at a steady speed.
+    float prior = t.smoothDist + c.vel * FRAME_PERIOD_S * (t.miss + 1);
+    t.smoothDist = prior + SMOOTH_ALPHA * (c.dist - prior);
+    t.miss = 0;
+    t.frames++;
+    t.lastDist = c.dist;
+    t.lastVel = c.vel;
+    t.angleDeg = c.angleDeg;
+    t.closing += SMOOTH_ALPHA * (-c.vel - t.closing);
+    if (t.smoothDist < t.minDist) t.minDist = t.smoothDist;
+    bool approaching = c.vel < MIN_APPROACH_VEL_MS;
+    if (approaching) t.approachHits++;
+    t.away = (c.vel > AWAY_VEL_MS) ? t.away + 1 : 0;
+    t.stall = approaching ? 0 : t.stall + 1;
 
-// Takes this frame's target cluster, returns what should actually be reported.
-static VehicleThreat confirmThreat(const Cluster& c) {
-    VehicleThreat none = {999.0f, 0.0f, 0.0f, false};
-
-    if (!c.found) {
-        if (!tracking) return none;
-        missStreak++;
-        trackFrames++;
-        if (confirmed) {
-            if (missStreak < CLEAR_FRAMES) return lastGood;   // ride through short dropouts
-            resetTrack();
-            return none;
-        }
-        if (missStreak > GAP_FRAMES) resetTrack();            // stopped moving: forget it
-        return none;
+    // walking away (by velocity or by distance) -> not an approach: drop it. If they turn
+    // around and come back, their approaching cluster starts a new track.
+    if (t.away >= AWAY_FRAMES || t.smoothDist > t.minDist + MAX_BACKOFF_M) {
+        t.active = false;
+        return;
     }
 
-    if (!tracking || fabsf(c.dist - predictedDist()) > CLUSTER_GATE_M * (missStreak + 1)) {
-        // nothing tracked yet, or a different object: start over (drops any alert)
-        startTrack(c);
-        return none;
-    }
-
-    missStreak = 0;
-    lastDist = c.dist;
-    lastVel = c.vel;
-    trackFrames++;
-    smoothDist += SMOOTH_ALPHA * (c.dist - smoothDist);
-    if (smoothDist < minDist) minDist = smoothDist;
-    if (c.vel < MIN_APPROACH_VEL_MS) approachHits++;
-    awayStreak = (c.vel > AWAY_VEL_MS) ? awayStreak + 1 : 0;
-    stallStreak = (c.vel < MIN_APPROACH_VEL_MS) ? 0 : stallStreak + 1;
-
-    // walking away (by velocity or by distance) -> not an approach: start over
-    if (awayStreak >= AWAY_FRAMES || smoothDist > minDist + MAX_BACKOFF_M) {
-        startTrack(c);
-        return none;
-    }
-
-    float closed = startDist - smoothDist;
-    float avgSpeed = closed / (trackFrames * FRAME_PERIOD_S);
-    if (!confirmed && trackFrames >= APPROACH_FRAMES && approachHits >= MIN_APPROACH_HITS &&
+    float closed = t.startDist - t.smoothDist;
+    float avgSpeed = closed / (t.frames * FRAME_PERIOD_S);
+    if (!t.confirmed && t.frames >= APPROACH_FRAMES && t.approachHits >= MIN_APPROACH_HITS &&
         closed >= MIN_CLOSED_M && avgSpeed >= MIN_AVG_SPEED_MS) {
-        confirmed = true;
-    }
-    if (!confirmed) return none;
-
-    // stopped (or just swaying) beyond NEAR_HOLD_M: no longer a threat
-    if (stallStreak >= STALL_FRAMES && smoothDist > NEAR_HOLD_M) {
-        resetTrack();
-        return none;
+        t.confirmed = true;
     }
 
-    lastGood.distance_m = smoothDist;
-    lastGood.approach_angle_deg = c.angleDeg;
-    lastGood.closing_speed_mps = (c.vel < 0.0f) ? -c.vel : 0.0f;
-    lastGood.isValid = true;
-    return lastGood;
+    // stopped (or just swaying): beyond NEAR_HOLD_M no longer a threat; within it, held for
+    // at most NEAR_HOLD_MAX_FRAMES
+    if (!t.confirmed || t.stall < STALL_FRAMES) {
+        t.holdFrames = 0;
+    } else if (t.smoothDist > NEAR_HOLD_M || ++t.holdFrames >= NEAR_HOLD_MAX_FRAMES) {
+        t.active = false;
+    }
+}
+
+// No moving cluster continued this track. presenceDist: distance of any points (moving or not)
+// still where a confirmed track was, or < 0 if none.
+static void missTrack(Track& t, float presenceDist) {
+    if (t.confirmed && presenceDist >= 0.0f) {
+        // slowed down or stopped: still there, keep the distance live (speed 0 = not approaching)
+        Cluster c = {presenceDist, 0.0f, t.angleDeg};
+        updateTrack(t, c);
+        return;
+    }
+    t.miss++;
+    t.frames++;
+    if (t.confirmed ? (t.miss >= CLEAR_FRAMES) : (t.miss > GAP_FRAMES)) t.active = false;
 }
 
 // ---------------------------------------------------------
@@ -391,7 +402,7 @@ void processRadarPacket(const uint8_t* data, size_t length) {
 
     size_t offset = HEADER_SIZE;
     // Collect every point in the detection zone (static ones too: they tell us how fast
-    // the radar itself is moving).
+    // the radar itself is moving, and they show where someone who stopped still is).
     static float px[MAX_POINTS], py[MAX_POINTS], pd[MAX_POINTS], pv[MAX_POINTS];
     static float bgRatio[MAX_POINTS];
     uint32_t n = 0;
@@ -412,11 +423,11 @@ void processRadarPacket(const uint8_t* data, size_t length) {
                 DetectedObject obj;
                 memcpy(&obj, data + offset + i * sizeof(DetectedObject), sizeof(DetectedObject));
 
-                if (obj.y >= MIN_REAR_DIST_M && obj.y <= MAX_REAR_DIST_M &&
-                    fabsf(obj.x) <= MAX_LANE_OFFSET_M && n < MAX_POINTS) {
+                float d = sqrtf(obj.x * obj.x + obj.y * obj.y);
+                if (d >= MIN_DIST_M && d <= MAX_DIST_M && n < MAX_POINTS) {
                     px[n] = RADAR_X_SIGN * obj.x;   // left/right swap, see RADAR_X_SIGN
                     py[n] = obj.y;
-                    pd[n] = sqrtf(obj.x * obj.x + obj.y * obj.y);
+                    pd[n] = d;
                     pv[n] = obj.velocity;
                     n++;
                 }
@@ -440,79 +451,127 @@ void processRadarPacket(const uint8_t* data, size_t length) {
         vBg = std::max(0.0f, bgRatio[nb / 2]);
     }
 
-    // Near hold (see NEAR_HOLD_M): is anything, moving or not, still where the threat is?
-    float nearHoldD = -1.0f;
-    if (confirmed && lastGood.distance_m <= NEAR_HOLD_M) {
-        for (uint32_t k = 0; k < n; k++) {
-            if (pd[k] >= NEAR_MIN_M && pd[k] <= NEAR_HOLD_M &&
-                fabsf(pd[k] - lastGood.distance_m) <= NEAR_HOLD_GATE_M &&
-                (nearHoldD < 0.0f || pd[k] < nearHoldD)) {
-                nearHoldD = pd[k];
-            }
-        }
-    }
-
-    // Keep only points that move differently from the background (= actually moving).
-    uint32_t moving = 0;
+    // Moving points: those that move differently from the background.
+    static bool mv[MAX_POINTS];
     for (uint32_t k = 0; k < n; k++) {
         float cosT = (pd[k] > 0.01f) ? py[k] / pd[k] : 0.0f;
-        if (fabsf(pv[k] - vBg * cosT) >= MOVING_VEL_MS) {
-            px[moving] = px[k]; py[moving] = py[k]; pd[moving] = pd[k]; pv[moving] = pv[k];
-            moving++;
-        }
+        mv[k] = fabsf(pv[k] - vBg * cosT) >= MOVING_VEL_MS;
     }
-    n = moving;
 
-    // Pick the cluster centre: where the tracked target should be now, or else the closest
-    // approaching point.
-    Cluster c = {false, 0.0f, 0.0f, 0.0f};
-    float seed = -1.0f;
-    if (tracking) {
-        seed = predictedDist();
-    } else {
-        for (uint32_t k = 0; k < n; k++) {
-            if (pv[k] < MIN_APPROACH_VEL_MS && (seed < 0.0f || pd[k] < seed)) seed = pd[k];
-        }
-    }
-    if (seed >= 0.0f) {
-        float gate = CLUSTER_GATE_M * (missStreak + 1);
-        float sd = 0.0f, sv = 0.0f, sx = 0.0f, sy = 0.0f;
+    // Group the moving points into clusters: points within LINK_M of each other (chained)
+    // are one person. Distance = median of the cluster (body parts spread out and the closest
+    // point hops between them), velocity = average.
+    static int8_t label[MAX_POINTS];
+    static uint16_t stack[MAX_POINTS];
+    static float tmp[MAX_POINTS];
+    Cluster cl[MAX_CLUSTERS];
+    int nc = 0;
+    for (uint32_t k = 0; k < n; k++) label[k] = -1;
+    for (uint32_t k = 0; k < n && nc < MAX_CLUSTERS; k++) {
+        if (!mv[k] || label[k] >= 0) continue;
+        uint32_t top = 0;
+        stack[top++] = k;
+        label[k] = nc;
         uint32_t m = 0;
-        for (uint32_t k = 0; k < n; k++) {
-            if (fabsf(pd[k] - seed) <= gate) {
-                sd += pd[k]; sv += pv[k]; sx += px[k]; sy += py[k];
-                m++;
+        float sv = 0.0f, sx = 0.0f, sy = 0.0f;
+        while (top > 0) {
+            uint16_t i = stack[--top];
+            tmp[m++] = pd[i];
+            sv += pv[i]; sx += px[i]; sy += py[i];
+            for (uint32_t j = 0; j < n; j++) {
+                if (!mv[j] || label[j] >= 0) continue;
+                float dx = px[j] - px[i], dy = py[j] - py[i];
+                if (dx * dx + dy * dy <= LINK_M * LINK_M) {
+                    label[j] = nc;
+                    stack[top++] = j;
+                }
             }
         }
-        if (m > 0) {
-            c.found = true;
-            c.dist = sd / m;
-            c.vel = sv / m;
-            c.angleDeg = atan2f(sx / m, sy / m) * (180.0f / M_PI);
-        }
+        std::nth_element(tmp, tmp + m / 2, tmp + m);
+        cl[nc].dist = tmp[m / 2];
+        cl[nc].vel = sv / m;
+        cl[nc].angleDeg = atan2f(sx / m, sy / m) * (180.0f / M_PI);
+        nc++;
     }
 
-    // only report a target that has been continuously approaching (see approach filter above),
-    // except that a confirmed threat right in front of the radar is held while it's still there
-    static uint16_t holdFrames = 0;   // frames the near hold has been keeping the alert up
-    VehicleThreat primaryThreat;
-    if (nearHoldD >= 0.0f && holdFrames >= NEAR_HOLD_MAX_FRAMES) {
-        // held too long: drop it; the next alert needs a fresh approach
-        resetTrack();
-        holdFrames = 0;
-        primaryThreat = {999.0f, 0.0f, 0.0f, false};
-    } else if (nearHoldD >= 0.0f) {
-        holdFrames++;
-        smoothDist = lastDist = minDist = nearHoldD;   // keep the track where the person is
-        lastVel = 0.0f;
-        missStreak = 0;
-        awayStreak = 0;
-        lastGood.distance_m = nearHoldD;
-        lastGood.closing_speed_mps = 0.0f;
-        primaryThreat = lastGood;
-    } else {
-        holdFrames = 0;
-        primaryThreat = confirmThreat(c);
+    // Match clusters to tracks: repeatedly take the closest (track, cluster) pair, measured
+    // from where the track should be now, until nothing is left within the gate.
+    bool clUsed[MAX_CLUSTERS] = {false};
+    bool trSeen[MAX_TRACKS] = {false};
+    for (;;) {
+        int bt = -1, bc = -1;
+        float best = 1e9f;
+        for (int i = 0; i < MAX_TRACKS; i++) {
+            if (!tracks[i].active || trSeen[i]) continue;
+            float pred = predictedDist(tracks[i]);
+            float gate = CLUSTER_GATE_M * (tracks[i].miss + 1);
+            for (int j = 0; j < nc; j++) {
+                if (clUsed[j]) continue;
+                float e = fabsf(cl[j].dist - pred);
+                if (e <= gate && e < best) { best = e; bt = i; bc = j; }
+            }
+        }
+        if (bt < 0) break;
+        trSeen[bt] = clUsed[bc] = true;
+        updateTrack(tracks[bt], cl[bc]);
+    }
+
+    // Tracks with no moving cluster this frame: is anything (moving or not) still where a
+    // confirmed one was? (Someone who slowed down or stopped; see PRESENCE_GATE_M.)
+    for (int i = 0; i < MAX_TRACKS; i++) {
+        Track& t = tracks[i];
+        if (!t.active || trSeen[i]) continue;
+        float presence = -1.0f;
+        if (t.confirmed) {
+            uint32_t m = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                if (fabsf(pd[k] - t.lastDist) <= PRESENCE_GATE_M) tmp[m++] = pd[k];
+            }
+            if (m > 0) {
+                std::nth_element(tmp, tmp + m / 2, tmp + m);
+                presence = tmp[m / 2];
+            }
+        }
+        missTrack(t, presence);
+    }
+
+    // Approaching clusters no track claimed start new tracks: in a free slot, or else in place
+    // of the unconfirmed track that has gone longest without points.
+    for (int j = 0; j < nc; j++) {
+        if (clUsed[j] || cl[j].vel >= MIN_APPROACH_VEL_MS) continue;
+        int slot = -1;
+        for (int i = 0; i < MAX_TRACKS && slot < 0; i++) {
+            if (!tracks[i].active) slot = i;
+        }
+        for (int i = 0; i < MAX_TRACKS && slot < 0; i++) {
+            if (!tracks[i].confirmed && tracks[i].miss > 0) slot = i;
+        }
+        if (slot < 0) continue;   // all slots busy with live targets
+        if (slot == shownTrack) shownTrack = -1;
+        startTrack(tracks[slot], cl[j]);
+    }
+
+    // Report the confirmed track closing in fastest. Stick with the one already shown unless
+    // another is closing at least SWITCH_MARGIN_MS faster.
+    int pick = -1;
+    for (int i = 0; i < MAX_TRACKS; i++) {
+        if (tracks[i].active && tracks[i].confirmed &&
+            (pick < 0 || tracks[i].closing > tracks[pick].closing)) pick = i;
+    }
+    if (shownTrack >= 0 && shownTrack != pick && tracks[shownTrack].active &&
+        tracks[shownTrack].confirmed &&
+        tracks[pick].closing < tracks[shownTrack].closing + SWITCH_MARGIN_MS) {
+        pick = shownTrack;
+    }
+    shownTrack = pick;
+
+    VehicleThreat primaryThreat = {999.0f, 0.0f, 0.0f, false};
+    if (pick >= 0) {
+        const Track& t = tracks[pick];
+        primaryThreat.distance_m = t.smoothDist;
+        primaryThreat.approach_angle_deg = t.angleDeg;
+        primaryThreat.closing_speed_mps = (t.closing > 0.0f) ? t.closing : 0.0f;
+        primaryThreat.isValid = true;
     }
 
     // FIX: Restructured this entire block so xQueueSend happens unconditionally
@@ -597,7 +656,7 @@ void receiveRadarByte(uint8_t value) {
 
 // RADAR_ALWAYS_ON: for testing without the HUD. The radar starts right after the ESP boots and
 // never stops, whether or not the HUD is connected. Comment it out to go back to radar-follows-HUD.
-#define RADAR_ALWAYS_ON
+// #define RADAR_ALWAYS_ON
 
 static bool radarRunning = false;
 static bool hudSeen = false;        // HUD connected at least once since the last stop
@@ -618,7 +677,7 @@ static void updateRadarPower() {
     if (wanted && !radarRunning) {
         Serial.println("[RADAR] HUD connected: starting radar");
         resetPacketParser();
-        resetTrack();
+        resetTracks();
         sendRadarConfiguration();   // ~6 s: full config, ends with sensorStart
 #ifdef USE_BRIDGE
         drainSerialInput();
@@ -628,7 +687,7 @@ static void updateRadarPower() {
         Serial.println("[RADAR] HUD gone: stopping radar");
         sendRadarStop();
         resetPacketParser();
-        resetTrack();
+        resetTracks();
         digitalWrite(LED_PIN, LOW);
         radarRunning = false;
         hudSeen = false;
