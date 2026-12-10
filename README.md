@@ -47,6 +47,6 @@ Navigation can be started any time. The helmet script is designed to connect aut
 ## Encoder Actions
 * Turn knob: switch modes (speed, dist, time)
 * Click: big or small info display 
-* Hold 2 s: switch between demo on HDMI and the web view 
+* Long press: debug mode or normal display 
 
 
