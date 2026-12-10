@@ -31,7 +31,7 @@ class HUDState:
         self.gps_time = 0.0      # monotonic time of last GPS / radar / nav update
         self.radar_time = 0.0    # (display treats data older than its *_STALE_S as gone)
         self.nav_time = 0.0
-        self.debug = True        # start on the debug screen; long press toggles it
+        self.debug = False       # start on the real HUD; long press (0.5-3 s) toggles the debug screen
         self.demo = None         # --demo: DemoRide, speed/trip from the phone's nav simulation
 
 # --- Worker Threads ---
