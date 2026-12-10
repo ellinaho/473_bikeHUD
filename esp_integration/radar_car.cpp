@@ -45,14 +45,22 @@
 #define RADAR_DATA_TX 18  
 #define LED_PIN       2
 
-// CAR config: long range (~30 m) profile, 10 Hz frames (frameCfg ... 100 ms),
-// static clutter removal on, CFAR range FOV 0-35 m, Doppler FOV +-10 m/s.
+// CAR config: long range (~70 m), 10 Hz frames (frameCfg ... 100 ms), static clutter removal on,
+// CFAR range FOV 0-72 m, Doppler FOV +-10 m/s.
+//   range:  max range = ADC rate * c / (2 * slope): 10 Msps, slope 19 MHz/us -> ~79 m of range
+//           bins, ~71 m usable, 0.31 m resolution. (Was slope 38 -> ~36 m, 0.15 m.)
+//   speed:  3 TX x (10 + 36 us) per chirp -> max closing speed ~9 m/s (20 mph), unchanged.
+//   loops:  32 per frame (was 16): +3 dB of signal for far cars, speed steps 0.56 m/s (was 1.1).
+//           Transmit time ~35 ms per second (was ~17), so the board runs somewhat warmer.
+//           Radar cube 256 x 32 x 12 antennas = 384 KB; 64 loops would not fit in its memory.
+//   A car's echo at 70 m is ~15 dB weaker than at 30 m, so detection out there is the limit:
+//   expect it to depend on the mounting/enclosure. Next steps if it's short: CFAR threshold 9 -> 8.
 static const char* RADAR_CONFIG_COMMANDS[] = {
     "sensorStop", "flushCfg", "dfeDataOutputMode 1", "channelCfg 15 7 0",
     "adcCfg 2 1", "adcbufCfg -1 0 1 1 1",
-    "profileCfg 0 60 10 6 36 0 0 38 1 256 10000 0 0 158",
+    "profileCfg 0 60 10 6 36 0 0 19 1 256 10000 0 0 158",
     "chirpCfg 0 0 0 0 0 0 0 1", "chirpCfg 1 1 0 0 0 0 0 2", "chirpCfg 2 2 0 0 0 0 0 4",
-    "frameCfg 0 2 16 0 100 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
+    "frameCfg 0 2 32 0 100 1 0", "lowPower 0 0", "guiMonitor -1 1 1 0 0 0 1",
     "cfarCfg -1 0 2 8 4 3 0 9 1", "cfarCfg -1 1 0 4 2 3 1 9 1",
     "multiObjBeamForming -1 1 0.5", "clutterRemoval -1 1",
     "calibDcRangeSig -1 0 -5 8 256", "extendedMaxVelocity -1 0",
@@ -61,7 +69,7 @@ static const char* RADAR_CONFIG_COMMANDS[] = {
     "measureRangeBiasAndRxChanPhase 0 1.5 0.2",
     "CQRxSatMonitor 0 3 5 121 0", "CQSigImgMonitor 0 127 4",
     "analogMonitor 0 0", "aoaFovCfg -1 -90 90 -90 90",
-    "cfarFovCfg -1 0 0 35.0", "cfarFovCfg -1 1 -10.0 10.0",
+    "cfarFovCfg -1 0 0 72.0", "cfarFovCfg -1 1 -10.0 10.0",
     "calibData 0 0 0", "sensorStart"
 };
 
@@ -74,13 +82,14 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 
 // --- detection parameters (CAR: a vehicle closing in on the bike from up to 30 m back) ---
 #define MIN_REAR_DIST_M    0.00f
-#define MAX_REAR_DIST_M    30.0f
+#define MAX_REAR_DIST_M    70.0f   // was 30
 #define MAX_LANE_OFFSET_M  3.0f   // was 6.0: your lane + the next one; skips sidewalks/parked cars
 // Left/right as mounted: -1 swaps the radar's left and right (it's mounted so a car on the left
 // read as right), so the angle sent to the HUD matches the rider's left/right. 1 = as the radar reports.
 #define RADAR_X_SIGN       -1.0f
-// Approaching = closing faster than 1.5 m/s (3.4 mph). The radar measures speed in ~1.1 m/s steps
-// (16 loops), so ANY small movement near it (someone fidgeting, a flag, a bush) reads as 1.1 m/s;
+// Approaching = closing faster than 1.5 m/s (3.4 mph). The radar measures speed in steps (~0.56 m/s
+// with 32 loops, was 1.1 with 16), so ANY small movement near it (someone fidgeting, a flag, a
+// bush) reads as at least one step;
 // with the old 0.45 m/s bar those counted as "approaching" and the tracker locked onto them.
 #define MIN_APPROACH_VEL_MS -1.5f   // was -0.45
 // Points closer than this are never picked as a new target (the rider, the bike, people standing
