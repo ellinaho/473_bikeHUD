@@ -2,9 +2,9 @@
 Starts the HUD (run_hud.sh) when the encoder button is held down.
 
 Runs at boot in place of the HUD (systemd/hud_launcher.service): the Pi boots to a dark screen,
-and holding the knob's button for HOLD_S seconds runs ./run_hud.sh in the first of MODES (expo
-demo on HDMI). Inside the HUD, holding the button for 3 s quits it (see encoder.py) and the
-launcher right away starts it again in the next mode, so each 3 s hold switches
+and holding the knob's button for HOLD_S (2) seconds runs ./run_hud.sh in the first of MODES (expo
+demo on HDMI). Inside the HUD, holding the button for 2 s quits it (see encoder.py) and the
+launcher right away starts it again in the next mode, so each 2 s hold switches
 --demo (HDMI)  <->  --web (browser at http://<pi-address>:8000, HDMI stays dark).
 If the HUD exits any other way (ESC, crash) the launcher goes back to waiting for a long press,
 which starts the same mode again.
@@ -17,8 +17,8 @@ when the HUD exits (except to switch modes: the ESP's 15 s grace covers the rest
 radar keeps running) and when systemd stops the launcher (SIGTERM, handled like Ctrl+C).
 
 The launcher only watches the button while the HUD is NOT running. It closes the button device
-before starting the HUD and reopens it afterwards, so presses meant for the HUD (long press =
-debug screen) never reach the launcher and can't start a second copy.
+before starting the HUD and reopens it afterwards, so presses meant for the HUD never reach the
+launcher and can't start a second copy.
 
 Usage (by hand, with the boot service stopped):
     ~/473_bikeHUD/.venv/bin/python hud_launcher.py
@@ -33,16 +33,16 @@ import evdev
 
 from ble_watchdog import ESP32_MAC
 
-HOLD_S = 1.5           # how long the button must be held to start the HUD
+HOLD_S = 2.0           # how long the button must be held to start the HUD
 BUTTON_NAME = "button@"   # same device name encoder.py looks for
 RETRY_S = 5.0          # wait between attempts to find the button (e.g. right after boot)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN_HUD = os.path.join(HERE, "run_hud.sh")
 
-# The modes a 3 s hold cycles through (arguments for run_hud.sh)
+# The modes a 2 s hold cycles through (arguments for run_hud.sh)
 MODES = [["--demo"], ["--web"]]   # (--web always uses the simulated ride, like --demo)
-QUIT_EXIT_CODE = 3   # main.py exits with this when the button was held 3 s (switch modes)
+QUIT_EXIT_CODE = 3   # main.py exits with this when the button was held 2 s (switch modes)
 
 
 def open_button():
@@ -94,7 +94,7 @@ def _on_sigterm(_signum, _frame):
 
 def main():
     mode = 0   # index into MODES of the mode to run
-    switching = False   # the HUD just quit with a 3 s hold: start the next mode right away
+    switching = False   # the HUD just quit with a 2 s hold: start the next mode right away
     while True:
         if not switching:
             dev = open_button()

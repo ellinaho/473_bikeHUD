@@ -3,8 +3,8 @@
 2. Read raw encoder events with read_raw_encoder()
 3. Translate raw events to encoder actions (click, scroll) with get_encoder_action()
 4. Update HUD mode based on encoder scroll with update_HUD_mode() (mode 1 -> mode 2, etc)
-5. Handle click actions with handle_clicks() (short press = small/big, long press = debug screen,
-   hold for quit_hold_s (3 s) = quit the HUD; hud_launcher.py restarts it in the other mode)
+5. Handle click actions with handle_clicks() (short press = small/big,
+   hold for quit_hold_s (2 s) = quit the HUD; hud_launcher.py restarts it in the other mode)
 6. Clear unread events in buffer with clear_buff()
 
 """
@@ -26,16 +26,14 @@ class HUDAction(IntEnum):
     NONE = 0
     SCROLL_CW = 1
     SCROLL_CCW = 2
-    SHORT_PRESS = 3
-    LONG_PRESS = 4
-    QUIT_PRESS = 5   # held for quit_hold_s (3 s): quit the HUD
+    SHORT_PRESS = 3  # released before quit_hold_s
+    QUIT_PRESS = 5   # held for quit_hold_s (2 s): quit the HUD (the launcher switches modes)
 
 class HUDEncoder:
     def __init__(self): 
         self.devices = []       # button is one device, spinning is one device
         self.time_pressed = None    # time.monotonic() when the button went down (None = not held)
-        self.long_press_thresh = 0.5  # held at least this long (but < quit_hold_s) = long press
-        self.quit_hold_s = 3.0        # held this long = quit the HUD (fires while still held)
+        self.quit_hold_s = 2.0        # held this long = quit the HUD (fires while still held)
         self.quit_fired = False       # quit already sent for this press: ignore its release
 
     def encoder_init(self, target_names: list = ["rotary@", "button@"]):
@@ -87,12 +85,9 @@ class HUDEncoder:
                 elif event.value == 0 and self.time_pressed is not None:  # released (rising)
                     press_duration = time.monotonic() - self.time_pressed
                     self.time_pressed = None
-                    if self.quit_fired:
+                    if self.quit_fired or press_duration >= self.quit_hold_s:
                         continue   # this press already quit the HUD
-                    if press_duration >= self.long_press_thresh:
-                        action = HUDAction.LONG_PRESS
-                    else:
-                        action = HUDAction.SHORT_PRESS
+                    action = HUDAction.SHORT_PRESS
 
         # still held past the quit threshold: quit now, without waiting for the release
         if (self.time_pressed is not None and not self.quit_fired
@@ -119,9 +114,7 @@ class HUDEncoder:
         "translate click actions into commands"
         if action == HUDAction.QUIT_PRESS:
             return "quit_hud"
-        if action == HUDAction.LONG_PRESS:
-            return "toggle_debug"
-        elif action == HUDAction.SHORT_PRESS:
+        if action == HUDAction.SHORT_PRESS:
             return "toggle_size"   # small <-> big
 
         return "NONE"

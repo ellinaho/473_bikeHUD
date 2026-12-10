@@ -18,7 +18,7 @@ from demo_ride import DemoRide
 import web_view
 
 WORKER_RESTART_S = 2.0     # pause before restarting a worker thread that crashed or gave up
-# Exit code when the HUD quits because the button was held 3 s: hud_launcher.py then restarts it
+# Exit code when the HUD quits because the button was held 2 s: hud_launcher.py then restarts it
 # in the other mode (--demo on HDMI <-> --web). Any other exit sends the launcher back
 # to waiting for a long press.
 QUIT_EXIT_CODE = 3
@@ -36,7 +36,6 @@ class HUDState:
         self.gps_time = 0.0      # monotonic time of last GPS / radar / nav update
         self.radar_time = 0.0    # (display treats data older than its *_STALE_S as gone)
         self.nav_time = 0.0
-        self.debug = False       # start on the real HUD; long press (0.5-3 s) toggles the debug screen
         self.demo = None         # --demo: DemoRide, speed/trip from the phone's nav simulation
 
 # --- Worker Threads ---
@@ -95,7 +94,7 @@ def gps_worker(q):
 
 def encoder_worker(q):
     """Listens to kernel input events. Only reports what the knob did; the main loop owns the
-    mode (so it can ignore turns, e.g. while the debug screen is open)."""
+    mode."""
     enc = HUDEncoder()
     try:
         enc.encoder_init()
@@ -160,7 +159,7 @@ def main():
 
     print("BikeHUD Engine running. Waiting for sensor data...")
 
-    quit_requested = False   # set by holding the knob's button for 3 s (see encoder.py)
+    quit_requested = False   # set by holding the knob's button for 2 s (see encoder.py)
     try:
         while not quit_requested:
             if display.should_quit():
@@ -187,24 +186,20 @@ def main():
                         state.ble = data
                     elif source == "encoder":
                         # knob turns change the mode, even on the threat page (it changes which
-                        # info sits at the bottom there), but not while the debug screen is open
-                        if not state.debug:
-                            state.mode = HUDEncoder.update_HUD_mode(state.mode, data["action"])
+                        # info sits at the bottom there)
+                        state.mode = HUDEncoder.update_HUD_mode(state.mode, data["action"])
                         cmd = data["cmd"]
 
                         # --- Process the physical clicks ---
                         if cmd == "quit_hud":
-                            # exits main.py, which ends run_hud.sh; hud_launcher.py then waits
-                            # for the next long press to start the HUD again
-                            print("[UI] Button held 3s: quitting the HUD")
+                            # exits main.py with QUIT_EXIT_CODE; hud_launcher.py then restarts
+                            # the HUD in the other mode (--demo <-> --web)
+                            print("[UI] Button held 2s: quitting the HUD to switch modes")
                             quit_requested = True
                             break
-                        elif cmd == "toggle_debug":
-                            state.debug = not state.debug
-                            print(f"[UI] Debug screen {'ON' if state.debug else 'OFF'}")
                         elif cmd == "toggle_size":
-                            # ignored on the debug screen (nothing to resize) and on the threat page
-                            if not state.debug and not is_threat_showing():
+                            # ignored on the threat page
+                            if not is_threat_showing():
                                 state.big = not state.big
                                 print(f"[UI] {'Big' if state.big else 'Small'} view")
 

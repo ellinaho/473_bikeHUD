@@ -11,13 +11,13 @@ chmod +x run_hud.sh               # first time only
 ```
 Check the output for `Started SixOS with dimensions ...`, `Connected to rotary@...`, and GPS / BLE messages.
 
-## Run on boot (systemd): long press to start, hold 3 s to switch modes
+## Run on boot (systemd): hold 2 s to start, hold 2 s to switch modes
 
 At boot the Pi waits with a dark screen. `systemd/hud_launcher.service` runs `hud_launcher.py`, which watches the encoder button:
 
-* **Hold the button 1.5 s** (HUD not running): starts the HUD in expo demo mode on HDMI (`./run_hud.sh --demo`).
-* **Inside the HUD:** short press = big/small view, hold 0.5 to 3 s and release = debug screen on/off, **hold 3 s = switch modes**: the HUD quits at the 3 s mark (while you're still holding) and the launcher restarts it right away in the other mode, `--demo` on HDMI <-> `--web` (browser at `http://<pi-address>:8000`, HDMI dark). The screen is blank for a few seconds while it restarts.
-* If the HUD crashes or quits on ESC, the launcher waits for the next 1.5 s hold and starts the same mode again.
+* **Hold the button 2 s** (HUD not running): starts the HUD in expo demo mode on HDMI (`./run_hud.sh --demo`).
+* **Inside the HUD:** short press = big/small view, **hold 2 s = switch modes**: the HUD quits at the 2 s mark (while you're still holding) and the launcher restarts it right away in the other mode, `--demo` on HDMI <-> `--web` (browser at `http://<pi-address>:8000`, HDMI dark). The screen is blank for a few seconds while it restarts.
+* If the HUD crashes or quits on ESC, the launcher waits for the next 2 s hold and starts the same mode again.
 * **To turn it all off:** `systemctl --user stop hud_launcher` (stops the HUD and drops the ESP's BLE link).
 * **Radar power follows the HUD:** the ESP keeps the radar stopped (`sensorStop`) until the HUD connects over BLE, then sends the full config (radar data starts ~6 s after the HUD starts). About 15 s after the HUD disconnects (quit, crash or power loss) it stops the radar again so it doesn't overheat. The launcher disconnects the ESP whenever the HUD exits (except to switch modes, which the 15 s covers) and when the launcher is stopped. This needs `RADAR_ALWAYS_ON` commented out in the radar code; with it defined the radar never stops. The radar board stays powered; it just stops transmitting and processing.
 
@@ -47,7 +47,7 @@ Stop the service before running `main.py` or `run_hud.sh` by hand. Two copies wo
 
 The HUD isn't restarted automatically if it crashes: hold the button again to restart it.
 
-**Start the HUD right at boot instead (no button):** `systemd/bikehud.service` runs `run_hud.sh` at boot and restarts it whenever it exits, including after a 3 s hold. Install it the same way with `bikehud` in place of `hud_launcher`, and only enable one of the two.
+**Start the HUD right at boot instead (no button):** `systemd/bikehud.service` runs `run_hud.sh` at boot and restarts it whenever it exits, including after a 2 s hold (same mode, no switching). Install it the same way with `bikehud` in place of `hud_launcher`, and only enable one of the two.
 
 ---
 
