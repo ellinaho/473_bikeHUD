@@ -20,7 +20,7 @@
 // RADAR_DEBUG_LOG: print one "DBG,..." line per radar frame (what was seen + tracker state).
 //   bridge.py saves these to a CSV in ~/radar_logs/ and prints when a car is first seen, when
 //   tracks start / restart (and why) and when a threat is confirmed. Comment out to turn off.
-#define RADAR_DEBUG_LOG
+// #define RADAR_DEBUG_LOG
 
 #define BRIDGE_BAUD   921600   // must match ESP_BAUD in bridge.py
 #define PI_UART_RX    26       // J2 pin 8, from Pi GPIO14 (TX)
