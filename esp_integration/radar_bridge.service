@@ -11,7 +11,7 @@
 Description=bikeHUD radar <-> ESP32 serial bridge
 
 [Service]
-ExecStart=/usr/bin/python3 -u %h/473_bikeHUD/esp_integration/bridge.py
+ExecStart=/usr/bin/python3 -u %h/bridge.py
 Restart=always
 RestartSec=3
 
