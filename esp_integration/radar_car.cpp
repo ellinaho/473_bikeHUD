@@ -87,14 +87,26 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // Left/right as mounted: -1 swaps the radar's left and right (it's mounted so a car on the left
 // read as right), so the angle sent to the HUD matches the rider's left/right. 1 = as the radar reports.
 #define RADAR_X_SIGN       -1.0f
-// Approaching = closing faster than 1.5 m/s (3.4 mph). The radar measures speed in steps (~0.56 m/s
-// with 32 loops, was 1.1 with 16), so ANY small movement near it (someone fidgeting, a flag, a
-// bush) reads as at least one step;
-// with the old 0.45 m/s bar those counted as "approaching" and the tracker locked onto them.
-#define MIN_APPROACH_VEL_MS -1.5f   // was -0.45
-// Points closer than this are never picked as a new target (the rider, the bike, people standing
-// at the radar). A tracked car still counts once it gets this close.
-#define NEAR_IGNORE_M      1.5f
+// Approaching = closing faster than 0.8 m/s (1.8 mph). The radar measures speed in steps (~0.56 m/s
+// with 32 loops), so a single step (fidgeting, a flag, a bush) still doesn't count, but two steps
+// (1.1 m/s, a car creeping up at 2.5 mph) do. SENSITIVITY OVER FALSE ALARMS: a car right behind
+// the bike must not be missed, so this was lowered from -1.5 (3 steps, 3.8 mph), which let slow
+// cars through. (Before that it was -0.45, which locked onto anything moving near the radar.)
+#define MIN_APPROACH_VEL_MS -0.8f   // was -1.5
+// Points closer than this are never picked as a new target (the bike's own wheel / rack). A
+// tracked car still counts once it gets this close.
+#define NEAR_IGNORE_M      0.8f     // was 1.5: a car right behind the bike couldn't start a track
+
+// --- proximity alert: anything moving right behind the bike is a threat, closing or not ---
+// The approach filter below only fires for something CLOSING in. A car following at the bike's
+// speed, or creeping too slowly to read as approaching, never would. So separately: any moving
+// point (moving relative to the background, see MOVING_VEL_MS) in the lane within PROXIMITY_M
+// that isn't moving away, seen PROX_FRAMES frames in a row (one missed frame tolerated), is
+// reported as a threat. Expect false alarms from cyclists / people moving right behind the bike.
+// [TUNE] PROXIMITY_M: how close counts as "right behind" (0 = proximity alert off).
+#define PROXIMITY_M        6.0f
+#define PROX_FRAMES        3        // 0.3 s at 10 Hz
+#define PROX_GROUP_M       1.0f     // points within this of the nearest one are averaged with it
 
 // --- approach filter: only alert on a vehicle that keeps closing in ---
 // The radar runs at 10 Hz (frameCfg ... 100 ms), so 1 frame = 100 ms.
@@ -115,7 +127,7 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // [TUNE] MOVING_VEL_MS:   points within this of the background's speed are static and ignored.
 // [TUNE] MIN_BG_POINTS:   fewer usable points than this -> assume the radar is standing still.
 // [TUNE] CLUSTER_GATE_M:  moving points within this distance of the target belong to it (one car).
-// [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (5 = 0.5 s).
+// [TUNE] APPROACH_FRAMES: frames the target must be tracked before alerting (3 = 0.3 s).
 // [TUNE] MIN_APPROACH_HITS: of those frames, how many must have the cluster moving toward the radar.
 // [TUNE] MIN_CLOSED_M:    smoothed distance must have dropped at least this much since tracking began.
 // [TUNE] MIN_AVG_SPEED_MS: average closing speed over the track.
@@ -126,15 +138,15 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 // [TUNE] SMOOTH_ALPHA:    EMA weight for new distance samples (lower = smoother, laggier).
 // [TUNE] STALL_FRAMES:    an unconfirmed track that isn't approaching for this many frames in a row
 //                         is dropped, so the tracker looks for something else.
-// [TUNE] MAX_UNCONFIRMED_FRAMES: an unconfirmed track older than this is dropped (a real car
-//                         confirms well within 1 s), so it can never get stuck on one thing.
+// [TUNE] MAX_UNCONFIRMED_FRAMES: an unconfirmed track older than this is dropped, so it can never
+//                         get stuck on one thing (2.5 s: long enough for a slow car to confirm).
 #define MOVING_VEL_MS     0.45f
 #define MIN_BG_POINTS     5
 #define CLUSTER_GATE_M    2.5f   // a car is ~4.5 m long; the radar mostly sees its front half
-#define APPROACH_FRAMES   5
-#define MIN_APPROACH_HITS 4
-#define MIN_CLOSED_M      1.0f
-#define MIN_AVG_SPEED_MS  1.0f    // was 0.45: the track must close at >= 1 m/s on average
+#define APPROACH_FRAMES   3       // was 5: confirm sooner
+#define MIN_APPROACH_HITS 2       // was 4: 2 of the first 3 frames approaching is enough
+#define MIN_CLOSED_M      0.4f    // was 1.0: a slow car needed over 1 s to close 1 m
+#define MIN_AVG_SPEED_MS  0.5f    // was 1.0: the track must close at >= 0.5 m/s on average
 #define AWAY_VEL_MS       0.2f
 #define AWAY_FRAMES       3
 #define MAX_BACKOFF_M     1.0f
@@ -142,8 +154,8 @@ static const size_t NUM_CONFIG_COMMANDS = sizeof(RADAR_CONFIG_COMMANDS) / sizeof
 #define CLEAR_FRAMES      5
 #define SMOOTH_ALPHA      0.6f
 #define FRAME_PERIOD_S    0.1f   // must match the frame period in frameCfg above
-#define STALL_FRAMES      3
-#define MAX_UNCONFIRMED_FRAMES 10   // 1 s at 10 Hz
+#define STALL_FRAMES      4       // was 3: a slow car's speed reading flickers below the bar
+#define MAX_UNCONFIRMED_FRAMES 25   // 2.5 s at 10 Hz (was 1 s: slow cars timed out first)
 #define MAX_POINTS        256
 
 static const uint8_t MAGIC_WORD[8] = {0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07};
@@ -205,8 +217,13 @@ static VehicleThreat lastGood = {999.0f, 0.0f, 0.0f, false};
 //   reset_away moving away for AWAY_FRAMES     reset_backoff  distance grew by MAX_BACKOFF_M
 //   reset_gap  lost for more than GAP_FRAMES   alert_end   lost for CLEAR_FRAMES while alerting
 //   stall      unconfirmed, not approaching    stuck       unconfirmed for MAX_UNCONFIRMED_FRAMES
-//   confirmed  became a threat this frame
+//   confirmed  became a threat this frame      proximity   proximity alert started (no track)
 static const char* trackEvent = "";
+
+// proximity alert state (see PROXIMITY_M)
+static uint8_t proxStreak = 0;   // frames in a row with something moving within PROXIMITY_M
+static uint8_t proxMiss = 0;     // frames in a row without it
+static bool    proxAlert = false;
 
 // Where the tracked car should be this frame: last seen distance moved by its velocity
 // over the frames since then (missStreak misses + this one).
@@ -525,6 +542,41 @@ void processRadarPacket(const uint8_t* data, size_t length) {
     // only report a target that has been continuously approaching (see approach filter above)
     VehicleThreat primaryThreat = confirmThreat(c);
 
+    // Proximity alert (see PROXIMITY_M): nearest moving, not-receding point right behind the bike.
+    float proxD = -1.0f;
+    uint32_t proxK = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (pd[k] >= NEAR_IGNORE_M && pd[k] <= PROXIMITY_M && pv[k] <= AWAY_VEL_MS &&
+            (proxD < 0.0f || pd[k] < proxD)) {
+            proxD = pd[k];
+            proxK = k;
+        }
+    }
+    VehicleThreat proxThreat = {999.0f, 0.0f, 0.0f, false};
+    if (proxD >= 0.0f) {
+        float sd = 0.0f, sv = 0.0f, sx = 0.0f, sy = 0.0f;
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            if (fabsf(pd[k] - pd[proxK]) <= PROX_GROUP_M) {
+                sd += pd[k]; sv += pv[k]; sx += px[k]; sy += py[k];
+                m++;
+            }
+        }
+        proxThreat.distance_m = sd / m;
+        proxThreat.approach_angle_deg = atan2f(sx / m, sy / m) * (180.0f / M_PI);
+        proxThreat.closing_speed_mps = (sv < 0.0f) ? -sv / m : 0.0f;
+        proxThreat.isValid = true;
+        if (proxStreak < 255) proxStreak++;
+        proxMiss = 0;
+    } else if (++proxMiss >= 2) {
+        proxStreak = 0;
+    }
+    bool proxNow = proxStreak >= PROX_FRAMES && proxThreat.isValid;
+    if (proxNow && !proxAlert && trackEvent[0] == '\0') trackEvent = "proximity";
+    proxAlert = proxStreak >= PROX_FRAMES;
+    // A confirmed closing car wins; otherwise report what's right behind the bike.
+    if (!primaryThreat.isValid && proxNow) primaryThreat = proxThreat;
+
 #ifdef RADAR_DEBUG_LOG
     // One line per frame; bridge.py turns these into a CSV (column names are in bridge.py).
     DBG_OUT.printf("DBG,%lu,%lu,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.1f,"
@@ -642,6 +694,8 @@ static void updateRadarPower() {
         Serial.println("[RADAR] HUD connected: starting radar");
         resetPacketParser();
         resetTrack();
+        proxStreak = proxMiss = 0;
+        proxAlert = false;
         sendRadarConfiguration();   // ~6 s: full config, ends with sensorStart
 #ifdef USE_BRIDGE
         drainSerialInput();
@@ -652,6 +706,8 @@ static void updateRadarPower() {
         sendRadarStop();
         resetPacketParser();
         resetTrack();
+        proxStreak = proxMiss = 0;
+        proxAlert = false;
         digitalWrite(LED_PIN, LOW);
         radarRunning = false;
         hudSeen = false;

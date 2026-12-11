@@ -137,7 +137,8 @@ esp_config_started = threading.Event()
 #   smooth_d, closed   smoothed distance, distance closed since the track started
 #   confirmed, threat_d   threat being reported, and its distance
 #   event              start | new_target | reset_away | reset_backoff | reset_gap | alert_end |
-#                      stall (dropped: not approaching) | stuck (dropped: unconfirmed for 1 s) | confirmed
+#                      stall (dropped: not approaching) | stuck (dropped: unconfirmed for 2.5 s) |
+#                      confirmed | proximity (something moving right behind the bike: threat)
 # ---------------------------------------------------------------------------
 LOG_DIR = os.path.expanduser(os.environ.get("RADAR_LOG_DIR", "~/radar_logs"))
 DBG_COLUMNS = ["frame", "pts", "moving", "far_any", "v_bg", "near_app_d", "near_app_v",
@@ -217,6 +218,8 @@ class RadarLog:
                 msg += (f"; first seen {now - self.first_seen[0]:.1f} s earlier "
                         f"at {self.first_seen[1]:.1f} m")
             print(msg)
+        elif ev == "proximity":
+            print(f"[THREAT] PROXIMITY: something moving {float(r['threat_d']):.1f} m behind the bike")
         if float(r["smooth_d"]) >= 0:
             self.last_d = float(r["smooth_d"])
 
